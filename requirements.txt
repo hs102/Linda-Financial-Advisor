@@ -1,0 +1,25 @@
+# Linda Financial Advisor — Dependencies
+# Python 3.10+ required
+
+# ── Core Framework ──────────────────────────────────────────
+flask>=3.0.0
+python-dotenv>=1.0.0
+
+# ── Twilio (WhatsApp) ──────────────────────────────────────
+twilio>=9.0.0
+
+# ── LangChain ──────────────────────────────────────────────
+langchain>=0.3.0
+langchain-core>=0.3.0
+langchain-google-genai>=2.0.0
+langchain-groq>=0.2.0
+
+# ── Google Gemini ──────────────────────────────────────────
+google-genai>=1.0.0
+
+# ── Market Data ────────────────────────────────────────────
+yfinance>=0.2.40
+requests>=2.31.0
+
+# ── Utilities ──────────────────────────────────────────────
+Pillow>=10.0.0
