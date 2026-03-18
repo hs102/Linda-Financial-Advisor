@@ -15,7 +15,7 @@ from typing import Any
 import requests
 from openai import OpenAI
 
-from config import OPENROUTER_API_KEY, OPENROUTER_BASE_URL, OPENROUTER_MODELS, OPENROUTER_VISION_MODELS, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN
+from config import OPENROUTER_API_KEY, OPENROUTER_BASE_URL, MODEL_VISION, MODEL_STANDARD, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN
 
 log = logging.getLogger(__name__)
 
@@ -35,19 +35,12 @@ def _get_client():
 
 
 def _get_vision_model() -> str:
-    """Return the best available VISION-capable model.
-    
-    Uses the agent's rotation index but clamps to the vision-only
-    model list so we never accidentally send an image to a text-only
-    model (e.g. llama-3.3-70b, gpt-oss-120b) which would error.
-    """
-    try:
-        from services.agent import _model_idx, _model_idx_lock
-        with _model_idx_lock:
-            idx = _model_idx % len(OPENROUTER_VISION_MODELS)
-        return OPENROUTER_VISION_MODELS[idx]
-    except Exception:
-        return OPENROUTER_VISION_MODELS[0]
+    """Return the vision model from the model roster."""
+    return MODEL_VISION
+
+
+# Fallback vision models for OpenRouter's 'models' field (secondary choices)
+_VISION_FALLBACKS = [MODEL_STANDARD]
 
 
 _EXTRACT_PROMPT = """You are a financial portfolio parser. Analyze the wallet/portfolio screenshot and extract EVERY holding you can see.
@@ -72,11 +65,10 @@ def extract_portfolio_from_image(image_source: str) -> list[dict[str, Any]]:
         response = client.chat.completions.create(
             model=_get_vision_model(),
             extra_body={
-                "models": OPENROUTER_VISION_MODELS[1:],  # Fallback to other vision models only
+                "models": _VISION_FALLBACKS,
                 "provider": {
                     "data_collection": "deny",
                     "allow_fallbacks": True,
-                    "order": ["deepinfra", "together", "fireworks"],
                 },
             },
             messages=[{"role": "user", "content": [
@@ -88,8 +80,8 @@ def extract_portfolio_from_image(image_source: str) -> list[dict[str, Any]]:
         )
 
         raw = response.choices[0].message.content.strip()
-        raw = re.sub(r"^{3}(?:json)?\s*", "", raw)
-        raw = re.sub(r"\s*{3}$", "", raw)
+        raw = re.sub(r"^`{3}(?:json)?\s*", "", raw)
+        raw = re.sub(r"\s*`{3}$", "", raw)
 
         holdings = json.loads(raw)
         if not isinstance(holdings, list):
@@ -119,11 +111,10 @@ def analyze_image_general(image_source: str, user_prompt: str) -> str:
         response = client.chat.completions.create(
             model=_get_vision_model(),
             extra_body={
-                "models": OPENROUTER_VISION_MODELS[1:],  # Fallback to other vision models only
+                "models": _VISION_FALLBACKS,
                 "provider": {
                     "data_collection": "deny",
                     "allow_fallbacks": True,
-                    "order": ["deepinfra", "together", "fireworks"],
                 },
             },
             messages=[{"role": "user", "content": [

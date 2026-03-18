@@ -90,9 +90,184 @@ def init_db() -> None:
         CREATE INDEX IF NOT EXISTS idx_snap_user   ON portfolio_snapshots(user_id);
         CREATE INDEX IF NOT EXISTS idx_rec_user    ON recommendations(user_id);
         CREATE INDEX IF NOT EXISTS idx_facts_user  ON pinned_facts(user_id);
+
+        -- ── Trade tracker ────────────────────────────────
+        CREATE TABLE IF NOT EXISTS tracked_trades (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id         TEXT    NOT NULL,
+            symbol          TEXT    NOT NULL,
+            asset_type      TEXT    NOT NULL,
+            action          TEXT    NOT NULL,
+            quantity        REAL    NOT NULL,
+            entry_price     REAL    NOT NULL,
+            entry_value     REAL    NOT NULL,
+            target_weeks    INTEGER NOT NULL,
+            withdraw_date   TEXT    NOT NULL,
+            status          TEXT    DEFAULT 'active',
+            notes           TEXT,
+            created_at      TEXT    NOT NULL,
+            last_checked_at TEXT,
+            last_price      REAL,
+            last_value      REAL,
+            current_pnl     REAL,
+            current_pnl_pct REAL,
+            peak_price      REAL,
+            lowest_price    REAL,
+            exit_price       REAL,
+            exit_reason      TEXT,
+            completed_at     TEXT,
+            final_pnl        REAL,
+            final_pnl_pct    REAL,
+            failure_category TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS trade_daily_logs (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            trade_id    INTEGER NOT NULL REFERENCES tracked_trades(id),
+            logged_date TEXT    NOT NULL,
+            price       REAL    NOT NULL,
+            value       REAL    NOT NULL,
+            pnl         REAL    NOT NULL,
+            pnl_pct     REAL    NOT NULL,
+            note        TEXT
+        );
+
+        -- ── Performance tracking ─────────────────────────
+        CREATE TABLE IF NOT EXISTS recommendation_outcomes (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            recommendation_id INTEGER,
+            user_id           TEXT    NOT NULL,
+            symbol            TEXT    NOT NULL,
+            action            TEXT    NOT NULL,
+            recommended_at    TEXT    NOT NULL,
+            price_at_rec      REAL    NOT NULL,
+            price_7d          REAL,
+            price_30d         REAL,
+            outcome_7d        TEXT,
+            outcome_30d       TEXT,
+            pnl_7d_pct        REAL,
+            pnl_30d_pct       REAL,
+            checked_at        TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS linda_learning_notes (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id     TEXT    NOT NULL,
+            note        TEXT    NOT NULL,
+            category    TEXT,
+            created_at  TEXT    NOT NULL
+        );
+
+        -- ── Daily net worth tracker ──────────────────────
+        CREATE TABLE IF NOT EXISTS networth_daily (
+            id                          INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id                     TEXT    NOT NULL,
+            date                        TEXT    NOT NULL,
+            binance_usd                 REAL    DEFAULT 0,
+            t212_usd                    REAL    DEFAULT 0,
+            t212_usd_converted          REAL    DEFAULT 0,
+            crypto_usd                  REAL    DEFAULT 0,
+            stocks_usd                  REAL    DEFAULT 0,
+            cash_usd                    REAL    DEFAULT 0,
+            total_usd                   REAL    DEFAULT 0,
+            total_bhd                   REAL    DEFAULT 0,
+            usd_to_bhd_rate             REAL    DEFAULT 0.377,
+            change_from_yesterday_usd   REAL    DEFAULT 0,
+            change_from_yesterday_pct   REAL    DEFAULT 0,
+            change_from_last_week_usd   REAL    DEFAULT 0,
+            change_from_last_week_pct   REAL    DEFAULT 0,
+            change_from_last_month_usd  REAL    DEFAULT 0,
+            change_from_last_month_pct  REAL    DEFAULT 0,
+            is_all_time_high            INTEGER DEFAULT 0,
+            all_time_high_usd           REAL    DEFAULT 0,
+            all_time_high_date          TEXT,
+            holdings_snapshot           TEXT,
+            crypto_symbols              TEXT,
+            stock_symbols               TEXT,
+            notes                       TEXT,
+            created_at                  TEXT    NOT NULL,
+            UNIQUE(user_id, date)
+        );
+
+        -- ── Model usage cost tracking ─────────────────────
+        CREATE TABLE IF NOT EXISTS model_usage_log (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id         TEXT,
+            model_used      TEXT    NOT NULL,
+            task_type       TEXT,
+            query_preview   TEXT,
+            created_at      TEXT    NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_trades_user    ON tracked_trades(user_id);
+        CREATE INDEX IF NOT EXISTS idx_tradelog_trade  ON trade_daily_logs(trade_id);
+        CREATE INDEX IF NOT EXISTS idx_outcomes_user   ON recommendation_outcomes(user_id);
+        CREATE INDEX IF NOT EXISTS idx_learning_user   ON linda_learning_notes(user_id);
+        CREATE INDEX IF NOT EXISTS idx_networth_user   ON networth_daily(user_id, date);
+        CREATE INDEX IF NOT EXISTS idx_model_log_user  ON model_usage_log(user_id);
+
+        -- ── Thinking model reasoning logs ──────────────
+        CREATE TABLE IF NOT EXISTS thinking_logs (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id             TEXT    NOT NULL,
+            query               TEXT    NOT NULL,
+            intent              TEXT,
+            thinking_content    TEXT    NOT NULL,
+            final_response      TEXT    NOT NULL,
+            thinking_tokens_used INTEGER,
+            output_tokens_used  INTEGER,
+            model_used          TEXT,
+            created_at          TEXT    NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_thinking_user ON thinking_logs(user_id);
+
+        -- ── Debate logs (bull vs bear pre-trade analysis) ──
+        CREATE TABLE IF NOT EXISTS debate_log (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id         TEXT    NOT NULL,
+            symbol          TEXT    NOT NULL,
+            bull_case       TEXT,
+            bear_case       TEXT,
+            market_data     TEXT,
+            triggered_by    TEXT,   -- 'conversational' or 'autonomous_scan'
+            created_at      TEXT    NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_debate_user ON debate_log(user_id);
+        CREATE INDEX IF NOT EXISTS idx_debate_symbol ON debate_log(symbol);
+
+        -- ── Order execution log (real + simulation) ─────
+        CREATE TABLE IF NOT EXISTS order_log (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id             TEXT    NOT NULL,
+            order_id            TEXT,
+            symbol              TEXT    NOT NULL,
+            side                TEXT    NOT NULL,      -- BUY or SELL
+            order_type          TEXT    NOT NULL,      -- MARKET, LIMIT, OCO, SIM_MARKET
+            quantity            REAL,
+            price               REAL,                  -- requested price (NULL for market)
+            executed_price      REAL,                  -- actual fill price
+            executed_qty        REAL,
+            total_usdt          REAL,
+            status              TEXT,                  -- FILLED, REJECTED, CANCELLED, PENDING, SIM_FILLED
+            error_message       TEXT,
+            linda_reasoning     TEXT,                  -- why Linda made this trade
+            is_simulation       INTEGER DEFAULT 0,     -- 0 = real, 1 = simulation
+            created_at          TEXT    NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_order_log_user   ON order_log(user_id);
+        CREATE INDEX IF NOT EXISTS idx_order_log_symbol ON order_log(user_id, symbol);
         """
     )
     conn.commit()
+    # ── Schema migrations (safe on every startup) ────────────
+    try:
+        conn.execute("ALTER TABLE tracked_trades ADD COLUMN failure_category TEXT")
+        conn.commit()
+        log.info("Migration: added failure_category column to tracked_trades")
+    except Exception:
+        pass  # Column already exists — normal after first run
     # One-time backfill of FTS index from existing conversations
     _fts_backfill(conn)
     conn.close()
@@ -242,6 +417,22 @@ def get_pinned_facts(user_id: str) -> dict[str, str]:
     return {r["key"]: r["value"] for r in rows}
 
 
+def set_user_setting(user_id: str, key: str, value: str) -> None:
+    """Persist a user preference (toggle etc.) using the pinned_facts store."""
+    set_pinned_fact(user_id, f"setting:{key}", value)
+
+
+def get_user_setting(user_id: str, key: str, default: str = "off") -> str:
+    """Read a user preference; returns *default* if never set."""
+    conn = _connect()
+    row = conn.execute(
+        "SELECT value FROM pinned_facts WHERE user_id = ? AND key = ?",
+        (user_id, f"setting:{key}"),
+    ).fetchone()
+    conn.close()
+    return row["value"] if row else default
+
+
 # ═══════════════════════════════════════════════════════════════
 #  Smart context builder  ★ main function for the agent ★
 # ═══════════════════════════════════════════════════════════════
@@ -264,6 +455,15 @@ def smart_context(user_id: str, query: str = "") -> str:
     """
     sections: list[str] = []
 
+    # ── Tier 0: Linda's self-assessment ──────────────────────
+    try:
+        from services.performance_tracker import get_linda_self_assessment
+        assessment = get_linda_self_assessment(user_id)
+        if assessment:
+            sections.append(assessment)
+    except Exception:
+        pass
+
     # ── Tier 1: Pinned facts ─────────────────────────────────
     facts = get_pinned_facts(user_id)
     if facts:
@@ -285,10 +485,16 @@ def smart_context(user_id: str, query: str = "") -> str:
     # ── Tier 2: Recent turns (last 6 messages) ───────────────
     recent = get_conversation_history(user_id, limit=6)
     if recent:
-        lines = ["💬 *Recent Conversation:*"]
+        lines = ["💬 *Recent Conversation (context only — DO NOT copy or repeat Linda's past responses):*"]
         for msg in recent:
-            prefix = "Yaseen" if msg["role"] == "user" else "Linda"
-            text = msg["content"][:280].replace("\n", " ")
+            if msg["role"] == "user":
+                prefix = "Yaseen"
+                text = msg["content"][:280].replace("\n", " ")
+            else:
+                # Truncate Linda's past responses aggressively — just enough for context,
+                # not enough to tempt the model into copy-pasting
+                prefix = "Linda [PAST — DO NOT REPEAT]"
+                text = msg["content"][:120].replace("\n", " ")
             lines.append(f"  [{msg['created_at'][11:16]}] {prefix}: {text}")
         sections.append("\n".join(lines))
 
@@ -394,6 +600,48 @@ def get_portfolio_history(user_id: str, limit: int = 10) -> list[dict[str, Any]]
 #  Recommendations log
 # ═══════════════════════════════════════════════════════════════
 
+def save_order_log(
+    user_id: str, symbol: str, side: str, order_type: str,
+    quantity: float = 0, price: float = 0, executed_price: float = 0,
+    executed_qty: float = 0, total_usdt: float = 0, status: str = "PENDING",
+    order_id: str = "", error_message: str = "", linda_reasoning: str = "",
+    is_simulation: int = 0,
+) -> int:
+    """Log an order attempt (both real and simulated) to the order_log table."""
+    conn = _connect()
+    cur = conn.execute(
+        """INSERT INTO order_log
+           (user_id, order_id, symbol, side, order_type, quantity, price,
+            executed_price, executed_qty, total_usdt, status, error_message,
+            linda_reasoning, is_simulation, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (user_id, order_id, symbol.upper(), side.upper(), order_type.upper(),
+         quantity, price, executed_price, executed_qty, total_usdt, status,
+         error_message, linda_reasoning, is_simulation, _now()),
+    )
+    row_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    return row_id
+
+
+def get_order_history(user_id: str, symbol: str = "", limit: int = 20) -> list[dict]:
+    """Return recent orders from order_log, optionally filtered by symbol."""
+    conn = _connect()
+    if symbol:
+        rows = conn.execute(
+            "SELECT * FROM order_log WHERE user_id=? AND symbol=? ORDER BY id DESC LIMIT ?",
+            (user_id, symbol.upper(), limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM order_log WHERE user_id=? ORDER BY id DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
 def save_recommendation(user_id: str, symbol: str, action: str, reasoning: str = "", price: float = 0) -> None:
     """Log a recommendation Linda made."""
     conn = _connect()
@@ -439,7 +687,378 @@ def format_past_recommendations(user_id: str) -> str:
     return "\n".join(lines)
 
 
+# ═══════════════════════════════════════════════════════════════
+#  Trade tracker
+# ═══════════════════════════════════════════════════════════════
+
+def create_tracked_trade(
+    user_id: str, symbol: str, asset_type: str, quantity: float,
+    entry_price: float, target_weeks: int, notes: str = "",
+) -> dict[str, Any]:
+    """Create a new tracked trade and return its details."""
+    from datetime import timedelta
+
+    entry_value = quantity * entry_price
+    withdraw_date = (
+        datetime.now(timezone.utc) + timedelta(weeks=target_weeks)
+    ).strftime("%Y-%m-%d")
+
+    conn = _connect()
+    cur = conn.execute("""
+        INSERT INTO tracked_trades
+            (user_id, symbol, asset_type, action, quantity, entry_price, entry_value,
+             target_weeks, withdraw_date, status, notes, created_at,
+             peak_price, lowest_price, last_price, last_value)
+        VALUES (?, ?, ?, 'BUY', ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)
+    """, (
+        user_id, symbol.upper(), asset_type.lower(), quantity,
+        entry_price, entry_value, target_weeks, withdraw_date,
+        notes, _now(), entry_price, entry_price, entry_price, entry_value,
+    ))
+    trade_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+
+    # Calculate target levels
+    target_10 = entry_price * 1.10
+    target_20 = entry_price * 1.20
+    target_30 = entry_price * 1.30
+
+    log.info("Tracked trade created: #%d %s %s @ $%.4f x %.4f",
+             trade_id, symbol.upper(), asset_type, entry_price, quantity)
+
+    return {
+        "trade_id": trade_id,
+        "symbol": symbol.upper(),
+        "asset_type": asset_type,
+        "quantity": quantity,
+        "entry_price": entry_price,
+        "entry_value": round(entry_value, 2),
+        "withdraw_date": withdraw_date,
+        "target_weeks": target_weeks,
+        "price_for_10pct": round(target_10, 4),
+        "price_for_20pct": round(target_20, 4),
+        "price_for_30pct": round(target_30, 4),
+    }
+
+
+def update_all_tracked_trades(user_id: str) -> list[dict[str, Any]]:
+    """
+    Update all active trades with current prices.
+    Returns list of updated trade summaries.
+    """
+    from services.crypto_prices import get_price as get_crypto_price_data
+    from services.stock_prices import get_stock_price as get_stock_price_data
+
+    conn = _connect()
+    trades = conn.execute("""
+        SELECT id, symbol, asset_type, quantity, entry_price, entry_value,
+               peak_price, lowest_price, withdraw_date
+        FROM tracked_trades
+        WHERE user_id = ? AND status = 'active'
+    """, (user_id,)).fetchall()
+
+    results = []
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    for trade in trades:
+        # Fetch current price
+        try:
+            if trade["asset_type"] == "stock":
+                price_data = get_stock_price_data(trade["symbol"])
+            else:
+                price_data = get_crypto_price_data(trade["symbol"])
+        except Exception as exc:
+            log.warning("Price fetch failed for tracked trade %s: %s", trade["symbol"], exc)
+            continue
+
+        if not price_data:
+            continue
+
+        current_price = price_data.get("price", 0)
+        if not current_price:
+            continue
+
+        current_value = trade["quantity"] * current_price
+        pnl = current_value - trade["entry_value"]
+        pnl_pct = ((current_price - trade["entry_price"]) / trade["entry_price"]) * 100
+
+        peak = max(trade["peak_price"] or current_price, current_price)
+        lowest = min(trade["lowest_price"] or current_price, current_price)
+
+        # Update tracked_trades
+        conn.execute("""
+            UPDATE tracked_trades
+            SET last_checked_at = ?, last_price = ?, last_value = ?,
+                current_pnl = ?, current_pnl_pct = ?,
+                peak_price = ?, lowest_price = ?
+            WHERE id = ?
+        """, (_now(), current_price, round(current_value, 2),
+              round(pnl, 2), round(pnl_pct, 2), peak, lowest, trade["id"]))
+
+        # Insert daily log (skip if already logged today)
+        existing_log = conn.execute("""
+            SELECT id FROM trade_daily_logs
+            WHERE trade_id = ? AND logged_date = ?
+        """, (trade["id"], today)).fetchone()
+
+        if not existing_log:
+            conn.execute("""
+                INSERT INTO trade_daily_logs
+                    (trade_id, logged_date, price, value, pnl, pnl_pct)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (trade["id"], today, current_price, round(current_value, 2),
+                  round(pnl, 2), round(pnl_pct, 2)))
+
+        results.append({
+            "trade_id": trade["id"],
+            "symbol": trade["symbol"],
+            "entry_price": trade["entry_price"],
+            "current_price": current_price,
+            "pnl_usd": round(pnl, 2),
+            "pnl_pct": round(pnl_pct, 2),
+            "peak_price": peak,
+            "lowest_price": lowest,
+            "withdraw_date": trade["withdraw_date"],
+        })
+
+    conn.commit()
+    conn.close()
+    return results
+
+
+def get_trade_report(
+    user_id: str, symbol: str | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Get detailed report of active trades, optionally filtered by symbol.
+    Includes last 7 daily logs for each trade.
+    """
+    conn = _connect()
+
+    if symbol:
+        trades = conn.execute("""
+            SELECT * FROM tracked_trades
+            WHERE user_id = ? AND status = 'active' AND symbol = ?
+            ORDER BY created_at DESC
+        """, (user_id, symbol.upper())).fetchall()
+    else:
+        trades = conn.execute("""
+            SELECT * FROM tracked_trades
+            WHERE user_id = ? AND status = 'active'
+            ORDER BY created_at DESC
+        """, (user_id,)).fetchall()
+
+    results = []
+    now = datetime.now(timezone.utc)
+
+    for trade in trades:
+        # Get last 7 daily logs
+        logs = conn.execute("""
+            SELECT logged_date, price, value, pnl, pnl_pct
+            FROM trade_daily_logs
+            WHERE trade_id = ?
+            ORDER BY logged_date DESC
+            LIMIT 7
+        """, (trade["id"],)).fetchall()
+
+        created = datetime.strptime(
+            trade["created_at"], "%Y-%m-%d %H:%M:%S"
+        ).replace(tzinfo=timezone.utc)
+        days_elapsed = (now - created).days
+
+        withdraw_dt = datetime.strptime(
+            trade["withdraw_date"], "%Y-%m-%d"
+        ).replace(tzinfo=timezone.utc)
+        days_remaining = max(0, (withdraw_dt - now).days)
+
+        results.append({
+            "trade_id": trade["id"],
+            "symbol": trade["symbol"],
+            "asset_type": trade["asset_type"],
+            "quantity": trade["quantity"],
+            "entry_price": trade["entry_price"],
+            "entry_value": trade["entry_value"],
+            "current_price": trade["last_price"],
+            "current_value": trade["last_value"],
+            "pnl_usd": trade["current_pnl"],
+            "pnl_pct": trade["current_pnl_pct"],
+            "peak_price": trade["peak_price"],
+            "lowest_price": trade["lowest_price"],
+            "days_elapsed": days_elapsed,
+            "days_remaining": days_remaining,
+            "withdraw_date": trade["withdraw_date"],
+            "notes": trade["notes"],
+            "daily_logs": [
+                {"date": l["logged_date"], "price": l["price"], "pnl_pct": l["pnl_pct"]}
+                for l in reversed(logs)
+            ],
+        })
+
+    conn.close()
+    return results
+
+
+def complete_trade(
+    user_id: str, trade_id: int, exit_price: float, exit_reason: str = "",
+) -> dict[str, Any] | None:
+    """Mark a tracked trade as completed and calculate final P&L."""
+    conn = _connect()
+    trade = conn.execute("""
+        SELECT * FROM tracked_trades
+        WHERE id = ? AND user_id = ? AND status = 'active'
+    """, (trade_id, user_id)).fetchone()
+
+    if not trade:
+        conn.close()
+        return None
+
+    exit_value = trade["quantity"] * exit_price
+    final_pnl = exit_value - trade["entry_value"]
+    final_pnl_pct = ((exit_price - trade["entry_price"]) / trade["entry_price"]) * 100
+
+    conn.execute("""
+        UPDATE tracked_trades
+        SET status = 'completed', exit_price = ?, exit_reason = ?,
+            completed_at = ?, final_pnl = ?, final_pnl_pct = ?,
+            last_price = ?, last_value = ?,
+            current_pnl = ?, current_pnl_pct = ?
+        WHERE id = ?
+    """, (
+        exit_price, exit_reason, _now(),
+        round(final_pnl, 2), round(final_pnl_pct, 2),
+        exit_price, round(exit_value, 2),
+        round(final_pnl, 2), round(final_pnl_pct, 2),
+        trade_id,
+    ))
+    conn.commit()
+    conn.close()
+
+    log.info("Trade #%d completed: %s exit @ $%.4f, P&L: $%.2f (%.2f%%)",
+             trade_id, trade["symbol"], exit_price, final_pnl, final_pnl_pct)
+
+    return {
+        "trade_id": trade_id,
+        "symbol": trade["symbol"],
+        "entry_price": trade["entry_price"],
+        "exit_price": exit_price,
+        "quantity": trade["quantity"],
+        "final_pnl_usd": round(final_pnl, 2),
+        "final_pnl_pct": round(final_pnl_pct, 2),
+        "held_days": (
+            datetime.now(timezone.utc)
+            - datetime.strptime(trade["created_at"], "%Y-%m-%d %H:%M:%S")
+              .replace(tzinfo=timezone.utc)
+        ).days,
+        "exit_reason": exit_reason,
+    }
+
+
 # ── Internal helpers ─────────────────────────────────────────
 
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+# ── Thinking log ────────────────────────────────────────────────────
+
+def save_thinking_log(
+    user_id: str,
+    query: str,
+    intent: str,
+    thinking_content: str,
+    final_response: str,
+    thinking_tokens_used: int,
+    model_used: str,
+) -> None:
+    """Persist a thinking model's internal reasoning chain alongside its final response."""
+    conn = _connect()
+    try:
+        conn.execute(
+            """
+            INSERT INTO thinking_logs
+                (user_id, query, intent, thinking_content, final_response,
+                 thinking_tokens_used, model_used, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_id, query, intent, thinking_content, final_response,
+                thinking_tokens_used, model_used,
+                _now(),
+            ),
+        )
+        conn.commit()
+    except Exception as exc:
+        log.warning("save_thinking_log failed (non-fatal): %s", exc)
+    finally:
+        conn.close()
+
+
+def save_debate_log(
+    user_id: str,
+    symbol: str,
+    bull_case: str,
+    bear_case: str,
+    market_data: str,
+    triggered_by: str = "conversational",
+) -> None:
+    """Persist a bull vs bear debate for a symbol."""
+    conn = _connect()
+    try:
+        conn.execute(
+            """
+            INSERT INTO debate_log
+                (user_id, symbol, bull_case, bear_case, market_data, triggered_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (user_id, symbol.upper(), bull_case, bear_case, market_data, triggered_by, _now()),
+        )
+        conn.commit()
+    except Exception as exc:
+        log.warning("save_debate_log failed (non-fatal): %s", exc)
+    finally:
+        conn.close()
+
+
+def get_debate_log(user_id: str, symbol: str | None = None, limit: int = 10) -> list[dict]:
+    """Return recent debate logs, optionally filtered by symbol."""
+    conn = _connect()
+    try:
+        if symbol:
+            rows = conn.execute(
+                "SELECT * FROM debate_log WHERE user_id = ? AND symbol = ? ORDER BY created_at DESC LIMIT ?",
+                (user_id, symbol.upper(), limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM debate_log WHERE user_id = ? ORDER BY created_at DESC LIMIT ?",
+                (user_id, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+    except Exception as exc:
+        log.warning("get_debate_log failed: %s", exc)
+        return []
+    finally:
+        conn.close()
+
+
+def get_thinking_log(user_id: str, limit: int = 5) -> list[dict]:
+    """Return the most recent thinking logs for a user, newest first."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            """
+            SELECT query, thinking_content, final_response,
+                   thinking_tokens_used, created_at
+            FROM thinking_logs
+            WHERE user_id = ?
+            ORDER BY created_at DESC
+            LIMIT ?
+            """,
+            (user_id, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except Exception as exc:
+        log.warning("get_thinking_log failed (non-fatal): %s", exc)
+        return []
+    finally:
+        conn.close()

@@ -1,8 +1,8 @@
 """
-Binance read-only API integration for Linda Financial Advisor.
+Binance account API integration for Linda Financial Advisor.
 
 Fetches live portfolio balances and trade history using HMAC-SHA256 signed requests.
-This is a READ-ONLY key — zero trading permissions, data access only.
+Uses the TRADING key to read from the same account Linda trades on.
 
 Endpoints used:
   GET /api/v3/account      — spot account balances
@@ -20,7 +20,7 @@ from urllib.parse import urlencode
 
 import requests
 
-from config import BINANCE_API_KEY, BINANCE_SECRET_KEY
+from config import BINANCE_TRADING_API_KEY, BINANCE_TRADING_SECRET_KEY
 
 log = logging.getLogger(__name__)
 
@@ -33,8 +33,9 @@ MIN_VALUE_USD = 1.0
 STABLECOINS = {"USDT", "USDC", "BUSD", "TUSD", "DAI", "FDUSD", "UST"}
 
 # Stripped keys (guard against accidental whitespace in b.env)
-_API_KEY = BINANCE_API_KEY.strip()
-_SECRET_KEY = BINANCE_SECRET_KEY.strip()
+# Using TRADING keys to read from the same account Linda trades on
+_API_KEY = BINANCE_TRADING_API_KEY.strip()
+_SECRET_KEY = BINANCE_TRADING_SECRET_KEY.strip()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -71,7 +72,7 @@ def _sign(params: dict) -> str:
 
 def _headers() -> dict[str, str]:
     if not _API_KEY:
-        raise RuntimeError("BINANCE_API_KEY is not set — check b.env in the parent directory.")
+        raise RuntimeError("BINANCE_TRADING_API_KEY is not set — check b.env in the parent directory.")
     return {"X-MBX-APIKEY": _API_KEY}
 
 

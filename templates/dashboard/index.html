@@ -1,0 +1,665 @@
+<!DOCTYPE html>
+<html lang="en" class="bg-gray-950">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Linda Dashboard</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.13.3/dist/cdn.min.js"></script>
+  <script>tailwind.config = { theme: { extend: { colors: { gray: { 950: '#0a0b0e' } } } } }</script>
+  <style>
+    [x-cloak] { display: none !important; }
+    .stat-card  { @apply bg-gray-800 border border-gray-700 rounded-xl p-5; }
+    .badge      { @apply inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold; }
+    .tbl-row    { @apply border-b border-gray-700/50 hover:bg-gray-700/30 transition-colors; }
+    .tbl-td     { @apply px-4 py-3 text-sm text-gray-300 whitespace-nowrap; }
+    .tbl-th     { @apply px-4 py-3 text-xs font-semibold text-gray-400 uppercase tracking-wider whitespace-nowrap; }
+    .section-title { @apply text-lg font-semibold text-white mb-4 flex items-center gap-2; }
+    .card       { @apply bg-gray-800 border border-gray-700 rounded-xl; }
+    .tbl-wrap   { overflow-x: auto; overflow-y: auto; -webkit-overflow-scrolling: touch; scrollbar-width: thin; scrollbar-color: #4b5563 #1f2937; }
+    .tbl-wrap::-webkit-scrollbar        { height: 6px; width: 6px; }
+    .tbl-wrap::-webkit-scrollbar-track  { background: #1f2937; border-radius: 3px; }
+    .tbl-wrap::-webkit-scrollbar-thumb  { background: #4b5563; border-radius: 3px; }
+    ::-webkit-scrollbar       { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #1f2937; }
+    ::-webkit-scrollbar-thumb { background: #4b5563; border-radius: 3px; }
+    .clickable-row { cursor: pointer; }
+    .clickable-row:hover { background: rgba(99,102,241,0.08) !important; }
+  </style>
+</head>
+
+<body class="text-gray-100 min-h-screen font-sans antialiased" x-data="dashboard()" x-init="init()">
+
+  <!-- ── Trade Detail Modal ─────────────────────────────────── -->
+  <div x-show="modal.open" x-cloak
+       class="fixed inset-0 z-50 flex items-center justify-center p-4"
+       @keydown.escape.window="modal.open = false">
+    <!-- backdrop -->
+    <div class="absolute inset-0 bg-black/70 backdrop-blur-sm" @click="modal.open = false"></div>
+
+    <!-- panel -->
+    <div class="relative w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-gray-900 border border-gray-700 rounded-2xl shadow-2xl"
+         @click.stop>
+
+      <!-- header -->
+      <div class="sticky top-0 bg-gray-900 border-b border-gray-700 px-6 py-4 flex items-center justify-between rounded-t-2xl">
+        <div class="flex items-center gap-3">
+          <span class="text-xl font-bold text-white" x-text="modal.trade.symbol"></span>
+          <span class="badge" :class="(modal.trade.current_pnl_pct||0) >= 0 ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'"
+                x-text="((modal.trade.current_pnl_pct||0) >= 0 ? '+' : '') + (modal.trade.current_pnl_pct||0).toFixed(2) + '%'"></span>
+        </div>
+        <button @click="modal.open = false" class="p-2 rounded-lg hover:bg-gray-700 text-gray-400 hover:text-white transition-colors">
+          <svg class="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+        </button>
+      </div>
+
+      <div class="px-6 py-5 space-y-5">
+
+        <!-- Trade Stats Grid -->
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-3">
+          <div class="bg-gray-800 rounded-xl p-3">
+            <p class="text-xs text-gray-500 mb-1">Entry Price</p>
+            <p class="font-mono font-semibold text-white" x-text="'$' + (modal.trade.entry_price||0).toFixed(4)"></p>
+          </div>
+          <div class="bg-gray-800 rounded-xl p-3">
+            <p class="text-xs text-gray-500 mb-1">Current Price</p>
+            <p class="font-mono font-semibold" :class="(modal.trade.current_pnl_pct||0) >= 0 ? 'text-emerald-400' : 'text-red-400'"
+               x-text="modal.trade.last_price ? '$' + modal.trade.last_price.toFixed(4) : '--'"></p>
+          </div>
+          <div class="bg-gray-800 rounded-xl p-3">
+            <p class="text-xs text-gray-500 mb-1">P&amp;L</p>
+            <p class="font-mono font-semibold" :class="(modal.trade.current_pnl||0) >= 0 ? 'text-emerald-400' : 'text-red-400'"
+               x-text="((modal.trade.current_pnl||0) >= 0 ? '+$' : '-$') + Math.abs(modal.trade.current_pnl||0).toFixed(2)"></p>
+          </div>
+          <div class="bg-gray-800 rounded-xl p-3">
+            <p class="text-xs text-gray-500 mb-1">Peak Price</p>
+            <p class="font-mono text-gray-300" x-text="modal.trade.peak_price ? '$' + modal.trade.peak_price.toFixed(4) : '--'"></p>
+          </div>
+          <div class="bg-gray-800 rounded-xl p-3">
+            <p class="text-xs text-gray-500 mb-1">Lowest Price</p>
+            <p class="font-mono text-gray-300" x-text="modal.trade.lowest_price ? '$' + modal.trade.lowest_price.toFixed(4) : '--'"></p>
+          </div>
+          <div class="bg-gray-800 rounded-xl p-3">
+            <p class="text-xs text-gray-500 mb-1">Days Held</p>
+            <p class="font-semibold text-gray-300" x-text="(modal.trade.days_held||0) + 'd'"></p>
+          </div>
+        </div>
+
+        <!-- Notes -->
+        <template x-if="modal.trade.notes">
+          <div class="bg-gray-800/60 rounded-xl p-4">
+            <p class="text-xs text-gray-500 uppercase tracking-wider mb-2">Entry Notes</p>
+            <p class="text-sm text-gray-300 leading-relaxed" x-text="modal.trade.notes"></p>
+          </div>
+        </template>
+
+        <!-- Debate Section -->
+        <div>
+          <p class="text-xs text-gray-500 uppercase tracking-wider mb-3">Bull vs Bear Debate</p>
+
+          <template x-if="modal.debateLoading">
+            <div class="text-center py-6 text-gray-500 text-sm">Loading debate...</div>
+          </template>
+
+          <template x-if="!modal.debateLoading && !modal.debate">
+            <div class="bg-gray-800/60 rounded-xl p-4 text-center text-gray-500 text-sm">
+              No debate on record for this trade yet.<br>
+              <span class="text-xs">Debates are stored when Linda evaluates a trade.</span>
+            </div>
+          </template>
+
+          <template x-if="!modal.debateLoading && modal.debate">
+            <div class="space-y-3">
+              <!-- Debate meta -->
+              <div class="flex items-center gap-3 text-xs text-gray-500">
+                <span x-text="'Ran: ' + (modal.debate.datetime || modal.debate.created_at || '--')"></span>
+                <span class="badge bg-gray-700 text-gray-400" x-text="modal.debate.triggered_by || 'conversational'"></span>
+              </div>
+
+              <!-- Bull case -->
+              <div class="bg-emerald-950/40 border border-emerald-800/40 rounded-xl p-4">
+                <div class="flex items-center gap-2 mb-2">
+                  <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
+                  <span class="text-xs font-semibold text-emerald-400 uppercase tracking-wider">Bull Analyst</span>
+                </div>
+                <p class="text-sm text-gray-200 leading-relaxed whitespace-pre-wrap" x-text="modal.debate.bull_case"></p>
+              </div>
+
+              <!-- Bear case -->
+              <div class="bg-red-950/40 border border-red-800/40 rounded-xl p-4">
+                <div class="flex items-center gap-2 mb-2">
+                  <span class="w-2 h-2 rounded-full bg-red-400"></span>
+                  <span class="text-xs font-semibold text-red-400 uppercase tracking-wider">Bear Analyst</span>
+                </div>
+                <p class="text-sm text-gray-200 leading-relaxed whitespace-pre-wrap" x-text="modal.debate.bear_case"></p>
+              </div>
+            </div>
+          </template>
+        </div>
+
+      </div>
+    </div>
+  </div>
+
+  <!-- ── Header ─────────────────────────────────────────────── -->
+  <header class="sticky top-0 z-40 bg-gray-900/95 backdrop-blur border-b border-gray-800 px-6 py-3 flex items-center justify-between">
+    <div class="flex items-center gap-3">
+      <div class="w-8 h-8 rounded-lg bg-emerald-500/20 flex items-center justify-center text-emerald-400 font-bold">L</div>
+      <span class="text-white font-bold text-lg tracking-tight">Linda</span>
+      <span class="text-gray-500 text-sm font-mono">dashboard</span>
+    </div>
+    <div class="flex items-center gap-4 text-sm text-gray-400">
+      <span x-show="atHighTime" class="badge bg-amber-500/20 text-amber-400">All-Time High</span>
+      <span>Updated <span class="text-gray-300 font-mono" x-text="lastUpdated">--</span></span>
+      <button @click="refresh()" class="p-1.5 rounded-lg hover:bg-gray-700 transition-colors" title="Refresh">
+        <svg class="w-4 h-4" :class="loading ? 'animate-spin text-emerald-400' : 'text-gray-400'" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+          <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <main class="max-w-screen-xl mx-auto px-6 py-6 space-y-6">
+
+    <!-- Overview Cards -->
+    <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      <div class="stat-card">
+        <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Portfolio</p>
+        <p class="text-2xl font-bold text-white" x-text="overview.portfolio_total != null ? '$' + fmt(overview.portfolio_total) : '--'">--</p>
+        <p class="text-xs mt-1" :class="(overview.week_pnl_pct||0) >= 0 ? 'text-emerald-400' : 'text-red-400'">
+          <span x-text="overview.week_pnl_pct ? ((overview.week_pnl_pct >= 0 ? '+ ' : '- ') + Math.abs(overview.week_pnl_pct).toFixed(2) + '% this week') : 'Live from Binance'"></span>
+        </p>
+      </div>
+      <div class="stat-card">
+        <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Today P&amp;L</p>
+        <p class="text-2xl font-bold" :class="(overview.today_pnl||0) > 0 ? 'text-emerald-400' : (overview.today_pnl||0) < 0 ? 'text-red-400' : 'text-gray-400'"
+           x-text="overview.today_pnl && overview.today_pnl !== 0 ? ((overview.today_pnl >= 0 ? '+$' : '-$') + Math.abs(overview.today_pnl).toFixed(2)) : '--'">--</p>
+        <p class="text-xs text-gray-500 mt-1" x-text="overview.today_pnl_pct && overview.today_pnl_pct !== 0 ? ((overview.today_pnl_pct >= 0 ? '+ ' : '- ') + Math.abs(overview.today_pnl_pct).toFixed(2) + '%') : 'Needs 2+ daily snapshots'"></p>
+      </div>
+      <div class="stat-card">
+        <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Win Rate</p>
+        <p class="text-2xl font-bold" :class="(overview.win_rate||0) >= 55 ? 'text-emerald-400' : (overview.win_rate||0) >= 40 ? 'text-amber-400' : 'text-gray-400'"
+           x-text="overview.win_rate != null ? overview.win_rate + '%' : '--'">--</p>
+        <p class="text-xs text-gray-500 mt-1" x-text="overview.total_completed > 0 ? overview.win_count + ' W / ' + (overview.total_completed - overview.win_count) + ' L' : 'No completed trades yet'"></p>
+      </div>
+      <div class="stat-card">
+        <p class="text-xs text-gray-400 uppercase tracking-wider mb-1">Active Trades</p>
+        <p class="text-2xl font-bold text-blue-400" x-text="overview.active_count ?? '--'">--</p>
+        <p class="text-xs text-gray-500 mt-1" x-text="overview.total_completed + ' completed'"></p>
+      </div>
+    </div>
+
+    <!-- Net Worth Chart -->
+    <div class="card p-5" x-data="{ range: 30 }">
+      <div class="flex items-center justify-between mb-4">
+        <h2 class="section-title mb-0">Net Worth</h2>
+        <div class="flex gap-1">
+          <template x-for="r in [7,30,90,0]">
+            <button @click="range = r; loadChart(r)"
+              :class="range === r ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30' : 'bg-gray-700 text-gray-400 border-gray-600 hover:bg-gray-600'"
+              class="px-3 py-1 rounded-lg text-xs font-medium border transition-colors"
+              x-text="r === 0 ? 'ALL' : r + 'D'"></button>
+          </template>
+        </div>
+      </div>
+      <div class="h-56"><canvas id="networthChart"></canvas></div>
+    </div>
+
+    <!-- Live Assets -->
+    <div class="card">
+      <div class="px-5 pt-5 pb-3 flex items-center justify-between">
+        <h2 class="section-title mb-0">Assets <span class="text-xs text-emerald-400 font-normal ml-2">Live from Binance</span></h2>
+        <span class="text-xs text-gray-500" x-text="'$' + fmt(assets.reduce((s,a) => s + a.value_usd, 0)) + ' total'"></span>
+      </div>
+      <div class="tbl-wrap">
+        <table class="w-full" style="min-width:600px">
+          <thead class="bg-gray-900/60">
+            <tr>
+              <th class="tbl-th text-left">Symbol</th>
+              <th class="tbl-th text-right">Quantity</th>
+              <th class="tbl-th text-right">Price</th>
+              <th class="tbl-th text-right">Value (USD)</th>
+              <th class="tbl-th text-right">Portfolio %</th>
+              <th class="tbl-th text-right">Free</th>
+              <th class="tbl-th text-right">Locked</th>
+            </tr>
+          </thead>
+          <tbody>
+            <template x-if="assets.length === 0">
+              <tr><td colspan="7" class="tbl-td text-center text-gray-500 py-8">Loading assets...</td></tr>
+            </template>
+            <template x-for="a in assets" :key="a.symbol">
+              <tr class="tbl-row">
+                <td class="tbl-td font-bold text-white" x-text="a.symbol"></td>
+                <td class="tbl-td text-right font-mono" x-text="a.quantity.toFixed(6)"></td>
+                <td class="tbl-td text-right font-mono text-gray-300" x-text="a.price_usd >= 1 ? '$' + a.price_usd.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}) : '$' + a.price_usd.toFixed(4)"></td>
+                <td class="tbl-td text-right font-mono font-semibold text-white" x-text="'$' + a.value_usd.toFixed(2)"></td>
+                <td class="tbl-td text-right">
+                  <div class="flex items-center justify-end gap-2">
+                    <div class="w-16 bg-gray-700 rounded-full h-1.5">
+                      <div class="bg-emerald-500 h-1.5 rounded-full" :style="'width:' + Math.min(a.pct_of_portfolio,100) + '%'"></div>
+                    </div>
+                    <span class="font-mono text-gray-300 text-xs" x-text="a.pct_of_portfolio + '%'"></span>
+                  </div>
+                </td>
+                <td class="tbl-td text-right font-mono text-gray-400 text-xs" x-text="a.free.toFixed(6)"></td>
+                <td class="tbl-td text-right font-mono text-xs" :class="a.locked > 0 ? 'text-amber-400' : 'text-gray-600'" x-text="a.locked.toFixed(6)"></td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Active Positions + Stats -->
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <div class="lg:col-span-2 card">
+        <div class="px-5 pt-5 pb-3">
+          <h2 class="section-title">Active Positions <span class="text-xs text-gray-500 font-normal">click a row for details + debate</span></h2>
+        </div>
+        <div class="tbl-wrap" style="max-height:320px">
+          <table class="w-full" style="min-width:560px">
+            <thead class="bg-gray-900/60 sticky top-0">
+              <tr>
+                <th class="tbl-th text-left">Symbol</th>
+                <th class="tbl-th text-right">Entry</th>
+                <th class="tbl-th text-right">Current</th>
+                <th class="tbl-th text-right">P&amp;L%</th>
+                <th class="tbl-th text-right">Peak</th>
+                <th class="tbl-th text-right">Lowest</th>
+                <th class="tbl-th text-right">Days</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template x-if="activeTrades.length === 0">
+                <tr><td colspan="7" class="tbl-td text-center text-gray-500 py-8">No active positions</td></tr>
+              </template>
+              <template x-for="t in activeTrades" :key="t.symbol + t.days_held">
+                <tr class="tbl-row clickable-row" @click="openTradeModal(t)">
+                  <td class="tbl-td font-bold text-white" x-text="t.symbol"></td>
+                  <td class="tbl-td text-right font-mono text-gray-400" x-text="'$' + t.entry_price.toFixed(4)"></td>
+                  <td class="tbl-td text-right font-mono" x-text="t.last_price ? '$' + t.last_price.toFixed(4) : '--'"></td>
+                  <td class="tbl-td text-right font-mono font-bold"
+                      :class="t.current_pnl_pct >= 0 ? 'text-emerald-400' : 'text-red-400'"
+                      x-text="(t.current_pnl_pct >= 0 ? '+' : '') + t.current_pnl_pct.toFixed(2) + '%'"></td>
+                  <td class="tbl-td text-right font-mono text-gray-400" x-text="t.peak_price ? '$' + t.peak_price.toFixed(4) : '--'"></td>
+                  <td class="tbl-td text-right font-mono text-gray-400" x-text="t.lowest_price ? '$' + t.lowest_price.toFixed(4) : '--'"></td>
+                  <td class="tbl-td text-right text-gray-400" x-text="t.days_held + 'd'"></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card p-5 space-y-3">
+        <h2 class="section-title">Statistics</h2>
+        <template x-if="stats.total_trades === 0">
+          <p class="text-gray-500 text-sm">No completed trades yet</p>
+        </template>
+        <template x-if="stats.total_trades > 0">
+          <div class="space-y-3">
+            <div class="flex justify-between text-sm"><span class="text-gray-400">Total Trades</span><span class="font-semibold" x-text="stats.total_trades"></span></div>
+            <div class="flex justify-between text-sm">
+              <span class="text-gray-400">Win / Loss</span>
+              <span><span class="text-emerald-400" x-text="stats.win_count"></span><span class="text-gray-500"> / </span><span class="text-red-400" x-text="stats.loss_count"></span></span>
+            </div>
+            <div class="flex justify-between text-sm"><span class="text-gray-400">Avg Win</span><span class="text-emerald-400 font-mono" x-text="stats.avg_win_pct ? '+' + stats.avg_win_pct + '%' : '--'"></span></div>
+            <div class="flex justify-between text-sm"><span class="text-gray-400">Avg Loss</span><span class="text-red-400 font-mono" x-text="stats.avg_loss_pct ? '-' + stats.avg_loss_pct + '%' : '--'"></span></div>
+            <div class="flex justify-between text-sm">
+              <span class="text-gray-400">Total Realized P&amp;L</span>
+              <span class="font-semibold font-mono" :class="(stats.total_realized_pnl||0) >= 0 ? 'text-emerald-400' : 'text-red-400'"
+                    x-text="stats.total_realized_pnl != null ? ((stats.total_realized_pnl >= 0 ? '+$' : '-$') + Math.abs(stats.total_realized_pnl).toFixed(2)) : '--'"></span>
+            </div>
+            <div class="border-t border-gray-700 pt-3 flex justify-between text-sm">
+              <span class="text-gray-400">Kelly Fraction</span>
+              <span class="text-blue-400 font-mono" x-text="stats.kelly_fraction != null ? stats.kelly_fraction + '%' : '--'"></span>
+            </div>
+            <div class="flex justify-between text-sm">
+              <span class="text-gray-400">Best Symbol</span>
+              <span class="text-emerald-400 text-xs font-mono" x-text="stats.best_symbol ? stats.best_symbol + ' (+' + stats.best_symbol_avg + '%)' : '--'"></span>
+            </div>
+            <div class="flex justify-between text-sm">
+              <span class="text-gray-400">Worst Symbol</span>
+              <span class="text-red-400 text-xs font-mono" x-text="stats.worst_symbol ? stats.worst_symbol + ' (' + stats.worst_symbol_avg + '%)' : '--'"></span>
+            </div>
+            <template x-if="stats.rec_accuracy != null">
+              <div class="border-t border-gray-700 pt-3 flex justify-between text-sm">
+                <span class="text-gray-400">Rec Accuracy</span>
+                <span class="text-amber-400 font-mono" x-text="stats.rec_accuracy + '% (' + stats.rec_total + ')'"></span>
+              </div>
+            </template>
+          </div>
+        </template>
+      </div>
+    </div>
+
+    <!-- Completed Trades + Failure Breakdown -->
+    <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+      <div class="lg:col-span-2 card">
+        <div class="px-5 pt-5 pb-3">
+          <h2 class="section-title">Completed Trades</h2>
+        </div>
+        <div class="tbl-wrap" style="max-height:384px">
+          <table class="w-full" style="min-width:640px">
+            <thead class="bg-gray-900/60 sticky top-0">
+              <tr>
+                <th class="tbl-th text-left">Symbol</th>
+                <th class="tbl-th text-right">Entry</th>
+                <th class="tbl-th text-right">Exit</th>
+                <th class="tbl-th text-right">P&amp;L%</th>
+                <th class="tbl-th text-left">Category</th>
+                <th class="tbl-th text-right">Days</th>
+                <th class="tbl-th text-right">Date</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template x-if="completedTrades.length === 0">
+                <tr><td colspan="7" class="tbl-td text-center text-gray-500 py-8">No completed trades yet</td></tr>
+              </template>
+              <template x-for="t in completedTrades" :key="t.symbol + t.exit_date">
+                <tr class="tbl-row">
+                  <td class="tbl-td font-bold" :class="t.won ? 'text-emerald-400' : 'text-red-400'" x-text="t.symbol"></td>
+                  <td class="tbl-td text-right font-mono text-gray-400" x-text="'$' + t.entry_price.toFixed(4)"></td>
+                  <td class="tbl-td text-right font-mono" x-text="t.exit_price ? '$' + t.exit_price.toFixed(4) : '--'"></td>
+                  <td class="tbl-td text-right font-mono font-bold" :class="t.final_pnl_pct >= 0 ? 'text-emerald-400' : 'text-red-400'"
+                      x-text="(t.final_pnl_pct >= 0 ? '+' : '') + t.final_pnl_pct.toFixed(2) + '%'"></td>
+                  <td class="tbl-td">
+                    <span class="badge" :class="{
+                      'bg-emerald-500/20 text-emerald-400': t.failure_category==='WIN',
+                      'bg-gray-600/40 text-gray-400':       t.failure_category==='STOP_HIT',
+                      'bg-red-500/20 text-red-400':         t.failure_category==='RSI_WRONG'||t.failure_category==='MACD_WRONG',
+                      'bg-amber-500/20 text-amber-400':     t.failure_category==='ENTRY_TIMING',
+                      'bg-purple-500/20 text-purple-400':   t.failure_category==='NEWS_EVENT',
+                      'bg-orange-500/20 text-orange-400':   t.failure_category==='MARKET_CRASH',
+                      'bg-blue-500/20 text-blue-400':       t.failure_category==='MANUAL_EXIT',
+                    }" x-text="t.failure_category || '--'"></span>
+                  </td>
+                  <td class="tbl-td text-right text-gray-400" x-text="t.days_held + 'd'"></td>
+                  <td class="tbl-td text-right text-gray-500 font-mono text-xs" x-text="t.exit_date"></td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card p-5">
+        <h2 class="section-title">Failure Breakdown</h2>
+        <template x-if="failures.length === 0">
+          <p class="text-gray-500 text-sm">No classified trades yet</p>
+        </template>
+        <template x-if="failures.length > 0">
+          <div>
+            <div class="h-44 flex items-center justify-center"><canvas id="failureChart"></canvas></div>
+            <div class="mt-3 space-y-1.5">
+              <template x-for="f in failures" :key="f.category">
+                <div class="flex items-center justify-between text-xs">
+                  <div class="flex items-center gap-2">
+                    <span class="w-2 h-2 rounded-full" :style="'background:' + failureColor(f.category)"></span>
+                    <span class="text-gray-300" x-text="f.category"></span>
+                  </div>
+                  <span class="text-gray-400 font-mono" x-text="f.count + ' (' + f.pct + '%)'"></span>
+                </div>
+              </template>
+            </div>
+          </div>
+        </template>
+      </div>
+    </div>
+
+    <!-- Recent Debates -->
+    <div class="card">
+      <div class="px-5 pt-5 pb-3 flex items-center justify-between">
+        <h2 class="section-title mb-0">Recent Debates</h2>
+        <span class="text-xs text-gray-500" x-text="debates.length + ' on record'"></span>
+      </div>
+      <template x-if="debates.length === 0">
+        <p class="px-5 pb-5 text-gray-500 text-sm">No debates yet — they appear after Linda evaluates a trade.</p>
+      </template>
+      <div class="tbl-wrap" style="max-height:340px">
+        <table class="w-full" style="min-width:700px" x-show="debates.length > 0">
+          <thead class="bg-gray-900/60 sticky top-0">
+            <tr>
+              <th class="tbl-th text-left">Symbol</th>
+              <th class="tbl-th text-left">Triggered By</th>
+              <th class="tbl-th text-left">Bull Case (summary)</th>
+              <th class="tbl-th text-left">Bear Case (summary)</th>
+              <th class="tbl-th text-right">Date</th>
+            </tr>
+          </thead>
+          <tbody>
+            <template x-for="d in debates" :key="d.symbol + d.datetime">
+              <tr class="tbl-row clickable-row" @click="openDebateModal(d)">
+                <td class="tbl-td font-bold text-white" x-text="d.symbol"></td>
+                <td class="tbl-td">
+                  <span class="badge" :class="d.triggered_by === 'autonomous_scan' ? 'bg-purple-500/15 text-purple-400' : 'bg-blue-500/15 text-blue-400'" x-text="d.triggered_by || 'conversational'"></span>
+                </td>
+                <td class="tbl-td text-gray-400" style="max-width:220px;overflow:hidden;text-overflow:ellipsis" x-text="(d.bull_case||'').slice(0,80) + '...'"></td>
+                <td class="tbl-td text-gray-400" style="max-width:220px;overflow:hidden;text-overflow:ellipsis" x-text="(d.bear_case||'').slice(0,80) + '...'"></td>
+                <td class="tbl-td text-right text-gray-500 font-mono text-xs" x-text="d.datetime"></td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Order Log -->
+    <div class="card">
+      <div class="px-5 pt-5 pb-3 flex items-center justify-between">
+        <h2 class="section-title mb-0">Order Log</h2>
+        <span class="text-xs text-gray-500" x-text="orders.length + ' orders'"></span>
+      </div>
+      <div class="tbl-wrap" style="max-height:288px">
+        <table class="w-full" style="min-width:800px">
+          <thead class="bg-gray-900/60 sticky top-0">
+            <tr>
+              <th class="tbl-th text-left">Symbol</th>
+              <th class="tbl-th text-left">Side</th>
+              <th class="tbl-th text-right">Amount</th>
+              <th class="tbl-th text-right">Price</th>
+              <th class="tbl-th text-left">Status</th>
+              <th class="tbl-th text-left">Mode</th>
+              <th class="tbl-th text-left">Reasoning</th>
+              <th class="tbl-th text-right">Date</th>
+            </tr>
+          </thead>
+          <tbody>
+            <template x-if="orders.length === 0">
+              <tr><td colspan="8" class="tbl-td text-center text-gray-500 py-8">No orders yet</td></tr>
+            </template>
+            <template x-for="o in orders" :key="o.symbol + o.datetime">
+              <tr class="tbl-row">
+                <td class="tbl-td font-bold text-white" x-text="o.symbol"></td>
+                <td class="tbl-td"><span class="badge" :class="o.side==='BUY' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-red-500/20 text-red-400'" x-text="o.side"></span></td>
+                <td class="tbl-td text-right font-mono" x-text="o.total_usdt ? '$' + o.total_usdt.toFixed(2) : '--'"></td>
+                <td class="tbl-td text-right font-mono text-gray-400" x-text="o.executed_price ? '$' + o.executed_price.toFixed(4) : '--'"></td>
+                <td class="tbl-td"><span class="badge" :class="{
+                  'bg-emerald-500/15 text-emerald-400': o.status==='FILLED'||o.status==='SIM_FILLED'||o.status==='SIMULATED',
+                  'bg-red-500/15 text-red-400':         o.status==='REJECTED',
+                  'bg-gray-600/30 text-gray-400':       o.status==='CANCELLED',
+                  'bg-amber-500/15 text-amber-400':     o.status==='PENDING',
+                }" x-text="o.status"></span></td>
+                <td class="tbl-td">
+                  <span x-show="o.is_simulation" class="badge bg-blue-500/15 text-blue-400">SIM</span>
+                  <span x-show="!o.is_simulation" class="badge bg-gray-600/30 text-gray-400">LIVE</span>
+                </td>
+                <td class="tbl-td text-gray-400" style="max-width:260px;overflow:hidden;text-overflow:ellipsis" :title="o.reasoning" x-text="o.reasoning || '--'"></td>
+                <td class="tbl-td text-right text-gray-500 font-mono text-xs" x-text="o.datetime"></td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Learning Notes -->
+    <div class="card p-5">
+      <h2 class="section-title">Linda's Learning Notes</h2>
+      <template x-if="notes.length === 0">
+        <p class="text-gray-500 text-sm">No learning notes yet.</p>
+      </template>
+      <div class="space-y-4">
+        <template x-for="n in notes" :key="n.date + n.note">
+          <div class="flex gap-4">
+            <div class="shrink-0 w-24 text-right">
+              <span class="text-xs text-gray-500 font-mono" x-text="n.date"></span>
+            </div>
+            <div class="flex-1 border-l border-gray-700 pl-4">
+              <span class="badge bg-blue-500/15 text-blue-400 mb-1.5" x-text="n.category"></span>
+              <p class="text-sm text-gray-300 leading-relaxed" x-text="n.note"></p>
+            </div>
+          </div>
+        </template>
+      </div>
+    </div>
+
+  </main>
+
+  <script>
+    let networthChartInstance = null
+    let failureChartInstance  = null
+
+    function dashboard() {
+      return {
+        loading: false,
+        lastUpdated: '--',
+        atHighTime: false,
+        overview:        { portfolio_total: null, today_pnl: null, today_pnl_pct: null, week_pnl_pct: null, win_rate: null, win_count: 0, total_completed: 0, active_count: 0 },
+        assets:          [],
+        activeTrades:    [],
+        completedTrades: [],
+        stats:           { total_trades: 0, win_count: 0, loss_count: 0 },
+        failures:        [],
+        orders:          [],
+        notes:           [],
+        debates:         [],
+        modal: {
+          open:          false,
+          trade:         {},
+          debate:        null,
+          debateLoading: false,
+        },
+
+        async init() { await this.refresh() },
+
+        async refresh() {
+          this.loading = true
+          try {
+            const [ov, as_, at, ct, st, fa, or_, ln, db] = await Promise.all([
+              fetch('/dashboard/api/overview').then(r => r.json()),
+              fetch('/dashboard/api/assets').then(r => r.json()),
+              fetch('/dashboard/api/trades/active').then(r => r.json()),
+              fetch('/dashboard/api/trades/completed').then(r => r.json()),
+              fetch('/dashboard/api/stats').then(r => r.json()),
+              fetch('/dashboard/api/failures').then(r => r.json()),
+              fetch('/dashboard/api/orders').then(r => r.json()),
+              fetch('/dashboard/api/learning').then(r => r.json()),
+              fetch('/dashboard/api/debates').then(r => r.json()),
+            ])
+            this.overview        = ov
+            this.assets          = as_
+            this.activeTrades    = at
+            this.completedTrades = ct
+            this.stats           = st
+            this.failures        = fa
+            this.orders          = or_
+            this.notes           = ln
+            this.debates         = db
+            this.atHighTime      = ov.is_all_time_high || false
+            this.lastUpdated     = new Date().toLocaleTimeString()
+            await this.loadChart(30)
+            this.renderFailureChart()
+          } catch (e) {
+            console.error('Dashboard refresh failed:', e)
+          } finally {
+            this.loading = false
+          }
+        },
+
+        async openTradeModal(trade) {
+          this.modal.trade         = trade
+          this.modal.debate        = null
+          this.modal.debateLoading = true
+          this.modal.open          = true
+          try {
+            const d = await fetch(`/dashboard/api/debate/${trade.symbol}`).then(r => r.json())
+            this.modal.debate = (d && d.symbol) ? d : null
+          } catch(e) {
+            this.modal.debate = null
+          } finally {
+            this.modal.debateLoading = false
+          }
+        },
+
+        openDebateModal(debate) {
+          // Open modal in debate-only mode (no trade object)
+          this.modal.trade = { symbol: debate.symbol, current_pnl_pct: null, entry_price: 0, current_pnl: 0, days_held: 0 }
+          this.modal.debate = {
+            bull_case:    debate.bull_case,
+            bear_case:    debate.bear_case,
+            triggered_by: debate.triggered_by,
+            datetime:     debate.datetime,
+          }
+          this.modal.debateLoading = false
+          this.modal.open = true
+        },
+
+        async loadChart(days) {
+          const data = await fetch(`/dashboard/api/networth?days=${days}`).then(r => r.json())
+          const ctx  = document.getElementById('networthChart')
+          if (!ctx) return
+          if (networthChartInstance) { networthChartInstance.destroy(); networthChartInstance = null }
+          if (data.length === 0) return
+          const labels = data.map(d => d.date)
+          const values = data.map(d => d.total_usd)
+          const minVal = Math.min(...values) * 0.995
+          const gradient = ctx.getContext('2d').createLinearGradient(0, 0, 0, 200)
+          gradient.addColorStop(0, 'rgba(52,211,153,0.25)')
+          gradient.addColorStop(1, 'rgba(52,211,153,0.01)')
+          networthChartInstance = new Chart(ctx, {
+            type: 'line',
+            data: { labels, datasets: [{ data: values, borderColor: '#34d399', borderWidth: 2, backgroundColor: gradient, pointRadius: 0, pointHoverRadius: 4, tension: 0.35, fill: true }] },
+            options: {
+              responsive: true, maintainAspectRatio: false,
+              interaction: { mode: 'index', intersect: false },
+              plugins: {
+                legend: { display: false },
+                tooltip: { callbacks: { label: c => ' $' + c.parsed.y.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}) }, backgroundColor:'#1f2937', borderColor:'#374151', borderWidth:1, titleColor:'#9ca3af', bodyColor:'#f9fafb' }
+              },
+              scales: {
+                x: { ticks:{color:'#6b7280',maxTicksLimit:8,font:{size:11}}, grid:{display:false}, border:{display:false} },
+                y: { min:minVal, ticks:{color:'#6b7280',font:{size:11},callback:v=>'$'+v.toLocaleString()}, grid:{color:'rgba(75,85,99,0.3)'}, border:{display:false} }
+              }
+            }
+          })
+        },
+
+        renderFailureChart() {
+          const ctx = document.getElementById('failureChart')
+          if (!ctx || this.failures.length === 0) return
+          if (failureChartInstance) { failureChartInstance.destroy(); failureChartInstance = null }
+          const colors = this.failures.map(f => this.failureColor(f.category))
+          failureChartInstance = new Chart(ctx, {
+            type: 'doughnut',
+            data: { labels: this.failures.map(f=>f.category), datasets: [{ data: this.failures.map(f=>f.count), backgroundColor: colors.map(c=>c+'33'), borderColor: colors, borderWidth:1.5, hoverOffset:4 }] },
+            options: { responsive:true, maintainAspectRatio:true, cutout:'65%', plugins:{ legend:{display:false}, tooltip:{ callbacks:{label:c=>` ${c.label}: ${c.raw} (${this.failures[c.dataIndex].pct}%)`}, backgroundColor:'#1f2937', borderColor:'#374151', borderWidth:1, bodyColor:'#f9fafb' } } }
+          })
+        },
+
+        failureColor(cat) {
+          return {WIN:'#34d399',STOP_HIT:'#9ca3af',RSI_WRONG:'#f87171',MACD_WRONG:'#fb923c',ENTRY_TIMING:'#fbbf24',NEWS_EVENT:'#c084fc',MARKET_CRASH:'#f97316',MANUAL_EXIT:'#60a5fa'}[cat]||'#6b7280'
+        },
+
+        fmt(val) {
+          if (val == null) return '--'
+          return val.toLocaleString('en-US', { minimumFractionDigits:2, maximumFractionDigits:2 })
+        }
+      }
+    }
+  </script>
+
+</body>
+</html>

@@ -1,5 +1,8 @@
 """
-reset_memory.py — Wipe Linda's entire memory database.
+reset_memory.py — Wipe Linda's conversation memory (keeps trades & net worth history).
+
+Clears:  conversations, portfolio_snapshots, recommendations, pinned_facts
+Keeps:   tracked_trades, networth_snapshots, thinking_log, model_usage_log
 
 Usage:
     python reset_memory.py              # wipes ALL users
@@ -16,16 +19,24 @@ sys.path.insert(0, str(Path(__file__).parent))
 from config import DB_PATH
 from services import memory
 
+# Tables to wipe — trades, net worth history, and thinking logs are intentionally excluded
+WIPE_TABLES = [
+    "conversations",
+    "conversations_fts",
+    "portfolio_snapshots",
+    "recommendations",
+    "pinned_facts",
+]
+
 
 def reset_all():
     conn = memory._connect()
     try:
-        tables = ["conversations", "conversations_fts", "portfolio_snapshots",
-                  "recommendations", "pinned_facts"]
-        for t in tables:
+        for t in WIPE_TABLES:
             conn.execute(f"DELETE FROM {t}")
         conn.commit()
-        print(f"✅ ALL memory wiped from {DB_PATH}")
+        print(f"✅ Conversation memory wiped from {DB_PATH}")
+        print("   (tracked_trades, networth_snapshots, thinking_log preserved)")
     except Exception as e:
         print(f"❌ Error: {e}")
     finally:
@@ -35,12 +46,11 @@ def reset_all():
 def reset_user(user_id: str):
     conn = memory._connect()
     try:
-        tables = ["conversations", "conversations_fts", "portfolio_snapshots",
-                  "recommendations", "pinned_facts"]
-        for t in tables:
+        for t in WIPE_TABLES:
             conn.execute(f"DELETE FROM {t} WHERE user_id = ?", (user_id,))
         conn.commit()
-        print(f"✅ Memory wiped for user: {user_id}")
+        print(f"✅ Conversation memory wiped for user: {user_id}")
+        print("   (tracked_trades, networth_snapshots, thinking_log preserved)")
     except Exception as e:
         print(f"❌ Error: {e}")
     finally:

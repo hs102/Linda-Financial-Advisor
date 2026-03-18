@@ -1,236 +1,276 @@
-# Linda 📊 — AI Financial Advisor (WhatsApp Chatbot)
+# Linda — AI Financial Advisor & Autonomous Trader
 
-A Python-based AI financial advisor chatbot that operates via WhatsApp. Linda analyses your crypto and stock portfolios, gives Halal-compliant investment advice, and remembers every conversation.
-
----
-
-## ✨ Features
-
-| Feature | Description |
-|---|---|
-| 📸 **Wallet Screenshot Reader** | Send a screenshot of your portfolio — Linda extracts every holding using Gemini Vision |
-| 💰 **Live Crypto Prices** | Real-time data from CoinGecko (free tier, no key needed) |
-| 📈 **Live Stock Prices** | Real-time data via yfinance |
-| 📊 **Trend Analysis** | 7-day, 30-day, and 90-day price history and trends |
-| 📰 **News & Events** | Fetches recent headlines for your holdings |
-| ☪️ **Halal Compliance** | Flags Haram holdings and suggests Halal alternatives |
-| 🧠 **Persistent Memory** | Remembers past conversations, recommendations, and portfolio history per user |
-| 🤖 **LangChain Agent** | Smart tool-calling agent that decides what data to fetch and when |
-| 💬 **WhatsApp via Twilio** | Full two-way integration — text and images |
+Linda is a Telegram-based AI financial advisor that analyses crypto portfolios, gives Halal-compliant advice, and trades autonomously on Binance. She runs 24/7, learns from her own mistakes, and requires minimal oversight.
 
 ---
 
-## 📁 Project Structure
+## What Linda Does
+
+- **Answers questions** about your crypto/stock portfolio in plain language
+- **Autonomous trade scans** every 4 hours — buys/sells on Binance if criteria are met
+- **Morning briefings** at 09:00 UTC with daily market summary
+- **Halal compliance** — refuses to trade or recommend Haram assets
+- **Self-learning** — tracks whether her BUY/SELL calls were right, generates lessons monthly
+- **Adaptive position sizing** — reduces trade size when accuracy is low, increases when high
+- **Full simulation mode** — run everything with fake money before going live
+
+---
+
+## Architecture
 
 ```
-Linda-Financial-Advisor/
-├── app.py                      # Flask app — Twilio webhook & entry point
-├── config.py                   # Central configuration
-├── requirements.txt            # Python dependencies
-├── .env.template               # Environment variables template
-├── .gitignore
-├── README.md
-├── data/                       # SQLite database (auto-created)
-│   └── .gitkeep
-├── services/
-│   ├── __init__.py
-│   ├── agent.py                # LangChain agent with all tools
-│   ├── crypto_prices.py        # CoinGecko API client
-│   ├── stock_prices.py         # yfinance wrapper
-│   ├── gemini_vision.py        # Gemini Vision for screenshot parsing
-│   ├── news_search.py          # Google News RSS scraper
-│   ├── halal_checker.py        # Halal compliance engine
-│   └── memory.py               # SQLite persistent memory
-└── utils/
-    ├── __init__.py
-    └── formatters.py           # WhatsApp message formatting helpers
+Telegram message
+      │
+      ▼
+app.py (Flask webhook)
+      │
+      ├── Intent classifier (Gemini Flash Lite) → classifies query type
+      │
+      ▼
+build_agent(user_id, force_model, force_intents)
+      │
+      ├── System prompt  = BASE + smart_context() + intent module
+      │
+      └── LangGraph ReAct agent (30 tools)
+            │
+            ├── Market data  (CoinGecko, yfinance)
+            ├── Portfolio    (Binance API, Trading 212)
+            ├── Trade exec   (execute_buy / execute_sell)
+            ├── Risk check   (get_risk_status)
+            ├── News/search  (Tavily, Bing RSS)
+            └── Memory       (SQLite — recommendations, history)
+
+APScheduler (runs in background)
+      ├── 07:30 UTC — net worth snapshot
+      ├── 08:00 UTC — daily trade P&L update
+      ├── 09:00 UTC — morning briefing
+      ├── Hourly     — free RSI pre-scan (no LLM cost)
+      ├── Every 4h   — full market scan (Claude Sonnet 4.6)
+      ├── Monday     — weekly recommendation outcome check
+      └── 1st/month  — learning note generation
 ```
 
 ---
 
-## 🚀 Setup Instructions
+## Key Features
+
+| Feature | Detail |
+|---------|--------|
+| **Simulation mode** | `SIMULATION_MODE=True` — real prices, fake execution. Mirror your real portfolio balance. |
+| **Self-learning loop** | Recommendations saved → weekly accuracy check → monthly LLM lessons → injected into every prompt |
+| **Adaptive sizing** | Buy $10–$30 per trade based on historical accuracy score |
+| **Fear & Greed filter** | Fetches alternative.me index — no new buys above 75 (Extreme Greed) |
+| **Technical analysis** | RSI(14), volume ratio, MA20 proximity, 7d/30d trend, RSI divergence, sector concentration |
+| **Halal enforcement** | Mandatory `check_halal_compliance` for all non-watchlist coins before any trade |
+| **Hard risk controls** | Daily loss limit, max open positions, consecutive loss pause, position size cap |
+| **Three-tier model routing** | Heavy analysis → Qwen3 Thinking · Standard → Gemini 2.5 Flash · Simple → Flash Lite |
+
+---
+
+## Quick Start
 
 ### 1. Prerequisites
 
-- **Python 3.10+** installed
-- A **Google Gemini API key** (free) — [Get one here](https://aistudio.google.com/app/apikey)
-- A **Twilio account** (free trial works) — [Sign up here](https://www.twilio.com/try-twilio)
-- **ngrok** installed for local development — [Download here](https://ngrok.com/download)
+- Python 3.10+
+- Binance account (read-only key for portfolio, trading key for live execution)
+- Telegram bot token (`/newbot` via @BotFather)
+- OpenRouter API key (for LLM routing)
+- Optional: Tavily API key (web search), Trading 212 token
 
-### 2. Clone & Install
+### 2. Install
 
 ```bash
-# Clone the repository
-git clone <your-repo-url>
+git clone <repo-url>
 cd Linda-Financial-Advisor
-
-# Create a virtual environment
 python -m venv venv
-
-# Activate it
-# On Windows:
-venv\Scripts\activate
-# On macOS/Linux:
-source venv/bin/activate
-
-# Install dependencies
+venv\Scripts\activate       # Windows
 pip install -r requirements.txt
 ```
 
-### 3. Configure Environment Variables
+### 3. Configure
 
-```bash
-# Copy the template
-cp .env.template .env
-
-# Edit .env with your keys
-```
-
-Open `.env` and fill in:
+Copy `b.env.template` to `b.env` (one level above the repo) and fill in:
 
 ```env
-GEMINI_API_KEY=your_gemini_api_key_here
-TWILIO_ACCOUNT_SID=your_twilio_account_sid_here
-TWILIO_AUTH_TOKEN=your_twilio_auth_token_here
-TWILIO_WHATSAPP_NUMBER=whatsapp:+14155238886
+# Messaging
+MESSAGING_PROVIDER=telegram
+TELEGRAM_BOT_TOKEN=your_bot_token
+TELEGRAM_CHAT_ID=your_chat_id
+
+# LLMs
+OPENROUTER_API_KEY=your_openrouter_key
+
+# Binance (read key for portfolio, trading key for execution)
+BINANCE_API_KEY=your_read_only_key
+BINANCE_SECRET_KEY=your_read_only_secret
+BINANCE_TRADING_API_KEY=your_trading_key
+BINANCE_TRADING_SECRET_KEY=your_trading_secret
+
+# Optional
+TAVILY_API_KEY=your_tavily_key
+T212_API_TOKEN=your_t212_token
 ```
 
-### 4. Run Linda Locally
+### 4. Start
 
 ```bash
+# Windows — double-click or run:
+start_linda_startup.bat
+
+# Or directly:
 python app.py
 ```
 
-You should see:
-```
-🚀 Linda Financial Advisor starting on port 5000
-   Webhook URL:  http://localhost:5000/webhook
-   Test URL:     http://localhost:5000/test
-   Health check: http://localhost:5000/
-```
-
-### 5. Expose with ngrok (for Twilio)
-
-In a **separate terminal**:
-
+To set up Telegram webhook:
 ```bash
-ngrok http 5000
-```
-
-ngrok will output a public URL like:
-```
-Forwarding   https://abc123.ngrok-free.app -> http://localhost:5000
-```
-
-Copy the **https** URL.
-
-### 6. Configure Twilio WhatsApp Sandbox
-
-1. Go to [Twilio Console → Messaging → Try it out → Send a WhatsApp message](https://console.twilio.com/us1/develop/sms/try-it-out/whatsapp-learn)
-2. Follow the instructions to join the sandbox (send the join code from your phone)
-3. Go to **Sandbox Configuration**
-4. Set **"When a message comes in"** to:
-   ```
-   https://abc123.ngrok-free.app/webhook
-   ```
-   (Use your actual ngrok URL)
-5. Set the HTTP method to **POST**
-6. Click **Save**
-
-### 7. Start Chatting! 🎉
-
-Open WhatsApp on your phone and send a message to the Twilio sandbox number. Linda will respond!
-
----
-
-## 🧪 Local Testing (Without Twilio)
-
-You can test Linda without WhatsApp using the `/test` endpoint:
-
-```bash
-# Text message
-curl -X POST http://localhost:5000/test \
-  -H "Content-Type: application/json" \
-  -d '{"user_id": "test_user", "message": "What is the price of BTC?"}'
-
-# Portfolio screenshot
-curl -X POST http://localhost:5000/test \
-  -H "Content-Type: application/json" \
-  -d '{"user_id": "test_user", "image_url": "path/to/screenshot.png"}'
-```
-
-On Windows PowerShell:
-
-```powershell
-# Text message
-Invoke-RestMethod -Uri "http://localhost:5000/test" -Method Post -ContentType "application/json" -Body '{"user_id": "test_user", "message": "What is the price of BTC?"}'
+python scripts/setup_telegram.py
 ```
 
 ---
 
-## 📋 API Endpoints
+## Configuration
 
-| Endpoint | Method | Description |
-|---|---|---|
-| `/` | GET | Health check |
-| `/webhook` | POST | Twilio WhatsApp webhook |
-| `/test` | POST | Local testing endpoint (JSON body) |
+Key toggles in `config.py`:
 
----
-
-## ☪️ Halal Compliance
-
-Linda automatically checks every holding against known Haram sectors:
-
-| 🚫 Haram Sectors | ✅ Halal Sectors |
-|---|---|
-| Alcohol | Technology |
-| Gambling / Casinos | Healthcare |
-| Tobacco | Retail / Consumer Goods |
-| Adult Entertainment | Energy |
-| Conventional Banking | E-Commerce |
-| Weapons / Defense | Food & Beverage (non-alcohol) |
-
-When a Haram holding is detected, Linda will:
-1. Flag it with a clear warning
-2. Explain why it's Haram
-3. Suggest Halal-compliant alternatives
+| Setting | Default | What it does |
+|---------|---------|-------------|
+| `SIMULATION_MODE` | `True` | Use fake portfolio execution (set `False` to go live) |
+| `DISABLE_T212` | `True` | Disable Trading 212 integration |
+| `APPROVAL_THRESHOLD_USD` | `50` | Trades above this USD amount require Telegram approval |
+| `SHOW_TOOLS` | `True` | Send debug message showing which model + tools were used |
+| `SHOW_THINKING` | `False` | Show heavy model's internal reasoning in Telegram |
+| `AUTONOMOUS_BUY_AMOUNT_USD` | `15` | Base buy size (overridden by adaptive sizing) |
 
 ---
 
-## 🧠 Memory System
+## Talking to Linda
 
-Linda's memory is stored in a local SQLite database (`data/linda_memory.db`) and includes:
+Normal questions (conversational mode):
+```
+What's my portfolio worth?
+Analyze BTC for me
+Should I buy ETH right now?
+What's my total net worth?
+Log a trade: bought 0.01 BTC at $68000
+Show me my trade report
+```
 
-- **Conversation history** — every message sent and received, per user
-- **Portfolio snapshots** — timestamped records of portfolio compositions
-- **Recommendation log** — every BUY/SELL/HOLD recommendation with the price at the time
-
-Memory is keyed by phone number, so Linda can serve multiple users independently.
-
----
-
-## 🔧 Tech Stack
-
-| Component | Technology |
-|---|---|
-| Language | Python 3.10+ |
-| Agent Framework | LangChain |
-| LLM | Google Gemini 2.0 Flash |
-| Vision | Google Gemini Vision |
-| WhatsApp | Twilio API |
-| Crypto Data | CoinGecko API (free) |
-| Stock Data | yfinance |
-| Web Server | Flask |
-| Database | SQLite |
-| News | Google News RSS |
+Trigger on-demand scans from Telegram:
+```
+trade scan / market scan / run a scan / scan now
+morning briefing / daily briefing / daily report
+```
 
 ---
 
-## 📄 License
+## File Structure
 
-This project is for personal / educational use. Not financial advice.
+```
+Linda-Financial-Advisor/
+├── app.py                         # Flask webhook, scheduler, message handler
+├── config.py                      # All configuration + model routing
+├── requirements.txt
+│
+├── services/
+│   ├── agent.py                   # LangGraph agent, all 30 tools, SYSTEM_PROMPT
+│   ├── autonomous_scanner.py      # Scheduled scans: hourly pre-scan + market_scan + morning_briefing
+│   ├── classifier.py              # Intent classifier (SIMPLE_PRICE, PORTFOLIO_ANALYSIS, etc.)
+│   ├── memory.py                  # SQLite DB, smart_context(), conversation history
+│   ├── prompt_modules.py          # Per-intent system prompt injections
+│   ├── crypto_prices.py           # CoinGecko API (prices + history + volume)
+│   ├── stock_prices.py            # yfinance wrapper
+│   ├── halal_checker.py           # Halal compliance engine
+│   ├── news_search.py             # Bing/Google News RSS scraper
+│   ├── groq_vision.py             # Vision LLM for screenshot analysis
+│   ├── binance.py                 # Binance API (read + trade execution)
+│   ├── sim_portfolio.py           # Fake portfolio with real prices (simulation mode)
+│   ├── risk_manager.py            # Hard risk controls (drawdown, position size, etc.)
+│   ├── performance_tracker.py     # Weekly outcome checks + monthly learning notes
+│   ├── smart_search.py            # Tavily web search integration
+│   └── networth_tracker.py        # Daily net worth snapshots
+│
+├── utils/
+│   └── formatters.py              # Telegram markdown formatting helpers
+│
+├── docs/                          # Documentation
+│   ├── architecture.md            # System design and workflow overview
+│   ├── database_schema.md         # All 15 DB tables with columns and purpose
+│   ├── tools_reference.md         # All 30 agent tools with inputs/outputs
+│   └── trading_flow.md            # Trading decision flow, prompt layers, checklists
+│
+├── tests/                         # Test scripts
+│   ├── test_classifier.py
+│   ├── test_linda_qa.py
+│   ├── test_tools.py
+│   └── ...
+│
+├── scripts/                       # Utility scripts (not part of the app)
+│   ├── setup_telegram.py          # Register Telegram webhook
+│   ├── peek_db.py                 # Inspect SQLite database
+│   ├── reset_memory.py            # Wipe Linda's memory
+│   └── check_provider.py         # Verify API connections
+│
+├── backtest/                      # Historical backtesting
+│   ├── run_backtest.py            # Replay 90 days of market data
+│   └── historical_prices.py      # Download + cache Binance klines
+│
+└── data/
+    └── linda_memory.db            # SQLite database (auto-created)
+```
 
 ---
 
-Built with ❤️ — **Linda 📊**
+## Self-Learning Loop
+
+```
+Linda gives BUY/SELL/HOLD
+        │
+        ▼
+recommendation saved to DB (symbol, action, price, reasoning)
+        │
+        ▼  (every Monday)
+check_recommendation_outcomes()
+  → fetches current price for recs older than 7 days
+  → marks: correct / incorrect / neutral
+  → updates linda_accuracy_score in pinned_facts
+        │
+        ▼  (1st of every month)
+generate_learning_note()
+  → sends incorrect recs to Gemini Flash Lite
+  → gets 3 actionable lessons
+  → saves to linda_learning_notes
+        │
+        ▼  (every agent call)
+smart_context() Tier 0
+  → injects: "Accuracy: 65% | BUY: 7/10 | Lesson: avoid buying L1s during BTC consolidation"
+```
+
+---
+
+## Pre-Entry Checklist (Autonomous Scans)
+
+Before every autonomous buy, Linda enforces:
+
+1. Halal check — Haram = immediate skip
+2. RSI(14) < 35 (or < 45 in Extreme Fear)
+3. Volume ratio > 0.8 — drying up = skip
+4. 7d positive AND 30d not < -20%
+5. Price not > 15% above MA20
+6. Fear & Greed < 75 (Extreme Greed = no new buys)
+7. R:R ratio >= 1:2
+8. Position size <= 20% of portfolio (5% for small caps)
+9. No more than 2 coins from same sector
+10. Risk status OK (daily loss, open positions, consecutive losses)
+
+---
+
+## Documentation
+
+- [Architecture & Workflow](docs/architecture.md)
+- [Database Schema](docs/database_schema.md)
+- [Tools Reference](docs/tools_reference.md)
+- [Trading Flow & Prompt Layers](docs/trading_flow.md)
+
+---
+
+*Not financial advice. Built for personal use.*

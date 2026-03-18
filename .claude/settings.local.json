@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "allow": [
+      "WebFetch(domain:openrouter.ai)",
+      "WebSearch",
+      "WebFetch(domain:costgoat.com)",
+      "Bash(sqlite3 \"C:/Users/Mrher/code/Linda-Financial-Advisor/data/linda_memory.db\" \".tables\")",
+      "Bash(python3:*)",
+      "Bash(grep -r \"order\\\\|execute\\\\|trade\" /c/Users/Mrher/code/Linda-Financial-Advisor/services/*.py)",
+      "Bash(python -m py_compile app.py services/recommendation_parser.py services/performance_tracker.py)",
+      "Bash(python test_phase1.py)",
+      "Bash(python -c \":*)",
+      "Bash(python -m py_compile services/binance_trading.py services/sim_portfolio.py services/risk_manager.py services/agent.py services/memory.py config.py app.py)",
+      "Bash(python test_phase2.py)",
+      "Bash(python -m py_compile services/binance_trading.py)",
+      "Bash(python -c \"import ast; ast.parse\\(open\\(''services/autonomous_scanner.py''\\).read\\(\\)\\); print\\(''autonomous_scanner.py: OK''\\)\")",
+      "Bash(python -c \"import ast; ast.parse\\(open\\(''services/performance_tracker.py''\\).read\\(\\)\\); print\\(''performance_tracker.py: OK''\\)\")",
+      "Bash(python -m py_compile backtest/indicators.py backtest/run_backtest.py services/autonomous_scanner.py services/performance_tracker.py)",
+      "Bash(python -m py_compile app.py services/autonomous_scanner.py backtest/run_backtest.py backtest/indicators.py)"
+    ]
+  }
+}

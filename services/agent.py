@@ -17,31 +17,73 @@ from functools import wraps
 from langgraph.prebuilt import create_react_agent
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 from langchain_core.tools import tool
+import datetime
 from langchain_openai import ChatOpenAI
-from langchain_groq import ChatGroq
 
 from config import (
-    OPENROUTER_API_KEY, OPENROUTER_BASE_URL, OPENROUTER_MODEL, OPENROUTER_MODELS,
-    GROQ_API_KEY, GROQ_MODEL,
+    OPENROUTER_API_KEY, OPENROUTER_BASE_URL,
+    MODEL_HEAVY, MODEL_HEAVY_SONNET_PREV, MODEL_STANDARD, MODEL_LITE, MODEL_VISION, MODEL_BACKGROUND,
+    MODEL_FALLBACK_CHAIN, TOOL_CALL_UNRELIABLE_MODELS,
+    INTENT_TO_MODEL, INTENT_TO_MODULE, MODEL_TIER_RANK,
+    THINKING_MODELS, CLAUDE_THINKING_MODELS, TOKEN_BUDGETS,
+    SHOW_THINKING,
 )
 
 # ── Model rotation state ──────────────────────────────────────
-# Tracks which OpenRouter model to use next; auto-increments on 404/500
-_model_idx: int = 0
-_model_idx_lock = __import__('threading').Lock()
+_fallback_idx: int = 0
+_fallback_lock = __import__('threading').Lock()
+
+_last_invocation_meta: dict[str, dict] = {}
+_build_meta: dict[str, dict] = {}
+_thinking_capture = __import__('threading').local()
+
+
+class ThinkingChatOpenAI(ChatOpenAI):
+    def _create_chat_result(self, response, generation_info=None):
+        try:
+            if hasattr(response, 'choices') and response.choices:
+                raw_msg = response.choices[0].message
+                extra = getattr(raw_msg, 'model_extra', None) or {}
+                reasoning = (
+                    extra.get('reasoning')
+                    or extra.get('reasoning_content')
+                    or getattr(raw_msg, 'reasoning', None)
+                    or getattr(raw_msg, 'reasoning_content', None)
+                )
+                if reasoning:
+                    _thinking_capture.content = reasoning
+        except Exception:
+            pass
+        return super()._create_chat_result(response, generation_info)
+
+
+def get_last_invocation_meta(user_id: str) -> dict:
+    return _last_invocation_meta.get(user_id, {})
+
+
+def _rotate_model(current_model: str) -> str:
+    global _fallback_idx
+    with _fallback_lock:
+        try:
+            current_idx = MODEL_FALLBACK_CHAIN.index(current_model)
+            next_idx = current_idx + 1
+            if next_idx < len(MODEL_FALLBACK_CHAIN):
+                next_model = MODEL_FALLBACK_CHAIN[next_idx]
+                _fallback_idx = next_idx
+                log.warning("🔄 [FAILOVER] %s → %s", current_model, next_model)
+                return next_model
+        except ValueError:
+            pass
+    _fallback_idx = 0
+    first = MODEL_FALLBACK_CHAIN[0] if MODEL_FALLBACK_CHAIN else MODEL_STANDARD
+    log.warning("🔄 [FAILOVER] End of chain — resetting to %s", first)
+    return first
+
 
 def _get_current_model() -> str:
-    return OPENROUTER_MODELS[_model_idx % len(OPENROUTER_MODELS)]
+    return MODEL_FALLBACK_CHAIN[_fallback_idx % len(MODEL_FALLBACK_CHAIN)]
 
-def _rotate_model(failed_model: str) -> str:
-    """Bump to next model if current one is still the failed one."""
-    global _model_idx
-    with _model_idx_lock:
-        if OPENROUTER_MODELS[_model_idx % len(OPENROUTER_MODELS)] == failed_model:
-            _model_idx += 1
-        new_model = OPENROUTER_MODELS[_model_idx % len(OPENROUTER_MODELS)]
-    log.warning("🔄 [LLM] Rotated from %s → %s", failed_model, new_model)
-    return new_model
+
 from services import (
     binance,
     trading212,
@@ -52,9 +94,101 @@ from services import (
     memory,
     groq_vision,
 )
+from services.prompt_modules import (
+    PORTFOLIO_ANALYSIS_MODULE,
+    TRADE_ENTRY_MODULE,
+    TRADE_EXIT_MODULE,
+    NEWS_MODULE,
+    TRADE_TRACKER_MODULE,
+    RISK_MODULE,
+    PRICE_FORECAST_MODULE,
+    SIMPLE_BALANCE_MODULE,
+    TRADE_LOG_MODULE,
+)
+from services.smart_search import smart_search as tavily_smart_search, extract_url as tavily_extract_url, crawl_website as tavily_crawl_website
+from services import networth_tracker
 from utils.formatters import linda_sign
+from services.classifier import classify_intent
 
 log = logging.getLogger(__name__)
+
+# ── Module registry (maps intent module keys → prompt text) ──────
+MODULE_REGISTRY: dict[str, str] = {
+    "PORTFOLIO_ANALYSIS_MODULE": PORTFOLIO_ANALYSIS_MODULE,
+    "TRADE_ENTRY_MODULE":        TRADE_ENTRY_MODULE,
+    "TRADE_EXIT_MODULE":         TRADE_EXIT_MODULE,
+    "NEWS_MODULE":               NEWS_MODULE,
+    "TRADE_TRACKER_MODULE":      TRADE_TRACKER_MODULE,
+    "RISK_MODULE":               RISK_MODULE,
+    "PRICE_FORECAST_MODULE":     PRICE_FORECAST_MODULE,
+    "SIMPLE_BALANCE_MODULE":     SIMPLE_BALANCE_MODULE,
+    "TRADE_LOG_MODULE":          TRADE_LOG_MODULE,
+}
+
+
+def get_module_by_key(key: str | None) -> str:
+    if not key:
+        return ""
+    return MODULE_REGISTRY.get(key, "")
+
+
+# ── Technical indicator helpers (pure Python, shared by history tools) ──────
+
+def _ema_series(prices: list[float], period: int) -> list[float]:
+    """Calculate EMA series for a list of prices. Returns same-length list."""
+    if not prices:
+        return []
+    k = 2.0 / (period + 1)
+    result = [prices[0]]
+    for p in prices[1:]:
+        result.append(p * k + result[-1] * (1 - k))
+    return result
+
+
+def _calc_macd(prices: list[float]) -> dict | None:
+    """
+    Calculate MACD(12,26,9) from a list of daily closing prices.
+    Returns {macd_line, signal_line, histogram, macd_signal} or None if < 27 data points.
+
+    Interpretation:
+      histogram > 0  = bullish momentum (buy confirmation)
+      histogram < 0  = bearish momentum (avoid buying / consider selling)
+      histogram crosses 0 upward   = bullish crossover (strongest buy signal)
+      histogram crosses 0 downward = bearish crossover (strongest sell signal)
+    """
+    if len(prices) < 27:
+        return None
+    ema12 = _ema_series(prices, 12)
+    ema26 = _ema_series(prices, 26)
+    macd_values = [ema12[i] - ema26[i] for i in range(len(ema26))]
+    if len(macd_values) < 9:
+        return None
+    signal_values = _ema_series(macd_values, 9)
+
+    macd_now  = round(macd_values[-1],  6)
+    sig_now   = round(signal_values[-1], 6)
+    histogram = round(macd_now - sig_now, 6)
+    prev_hist = round(macd_values[-2] - signal_values[-2], 6) if len(macd_values) >= 2 else None
+
+    if prev_hist is not None:
+        if histogram > 0 and prev_hist <= 0:
+            macd_signal = "bullish_crossover — strongest buy confirmation"
+        elif histogram < 0 and prev_hist >= 0:
+            macd_signal = "bearish_crossover — strongest sell confirmation"
+        elif histogram > 0:
+            macd_signal = "bullish — momentum positive"
+        else:
+            macd_signal = "bearish — momentum negative"
+    else:
+        macd_signal = "bullish" if histogram > 0 else "bearish"
+
+    return {
+        "macd_line":   macd_now,
+        "signal_line": sig_now,
+        "histogram":   histogram,
+        "macd_signal": macd_signal,
+    }
+
 
 # ═══════════════════════════════════════════════════════════════
 #  LangChain Tools
@@ -102,7 +236,158 @@ def get_crypto_history(symbol: str, days: int = 30) -> str:
         "min_price": round(min(prices), 4),
         "max_price": round(max(prices), 4),
         "change_pct": round((prices[-1] - prices[0]) / prices[0] * 100, 2) if prices[0] else 0,
+        "macd":          _calc_macd(prices),
     })
+
+
+@tool
+def get_multiple_crypto_history(symbols: str, days: int = 30) -> str:
+    """
+    Get historical data (RSI, MACD, trend, volume, MA20) for multiple coins in ONE call.
+    Pass a comma-separated string of symbols, e.g. "BTC,ETH,SOL,XRP,BNB,ADA,AVAX,LINK".
+    Returns a dict mapping each symbol → {rsi_14, rsi_signal, macd, volume_ratio,
+    change_pct_7d, change_pct_30d, ma20_signal, current_price}.
+    ALWAYS use this instead of calling get_crypto_history in a loop — it fetches all
+    coins in parallel and costs just 1 tool call instead of N.
+    """
+    import concurrent.futures
+
+    sym_list = [s.strip().upper() for s in symbols.split(",") if s.strip()]
+
+    def _fetch_one(sym: str):
+        data = crypto_prices.get_historical_prices(sym, days)
+        if not data:
+            return sym, None
+        prices  = [d["price"] for d in data]
+        volumes = [d["volume"] for d in data if d.get("volume", 0) > 0]
+
+        # RSI(14)
+        rsi_14: float | None = None
+        if len(prices) >= 15:
+            deltas    = [prices[i] - prices[i - 1] for i in range(1, len(prices))]
+            gains     = [max(d, 0) for d in deltas[-14:]]
+            losses    = [abs(min(d, 0)) for d in deltas[-14:]]
+            avg_gain  = sum(gains) / 14
+            avg_loss  = sum(losses) / 14
+            rsi_14    = 100.0 if avg_loss == 0 else round(100 - (100 / (1 + avg_gain / avg_loss)), 1)
+
+        # Volume ratio
+        volume_ratio: float | None = None
+        if len(volumes) >= 7:
+            recent_vol   = sum(volumes[-3:]) / 3
+            avg_vol      = sum(volumes) / len(volumes)
+            volume_ratio = round(recent_vol / avg_vol, 2) if avg_vol > 0 else None
+
+        # 7d / 30d trend
+        change_7d  = round((prices[-1] - prices[-8])  / prices[-8]  * 100, 2) if len(prices) >= 8  and prices[-8]  else None
+        change_30d = round((prices[-1] - prices[-30]) / prices[-30] * 100, 2) if len(prices) >= 30 and prices[-30] else None
+
+        # MA20 signal
+        ma20_signal: str | None = None
+        if len(prices) >= 20:
+            ma20        = sum(prices[-20:]) / 20
+            pct_vs_ma20 = round((prices[-1] - ma20) / ma20 * 100, 1)
+            if pct_vs_ma20 > 15:
+                ma20_signal = f"price {pct_vs_ma20:+.1f}% above MA20 — extended"
+            elif pct_vs_ma20 < -10:
+                ma20_signal = f"price {pct_vs_ma20:+.1f}% below MA20 — potential support"
+            else:
+                ma20_signal = f"price {pct_vs_ma20:+.1f}% vs MA20"
+
+        return sym, {
+            "current_price":  round(prices[-1], 4),
+            "rsi_14":         rsi_14,
+            "rsi_signal":     (
+                "oversold — potential buy" if rsi_14 is not None and rsi_14 < 30
+                else "overbought — potential sell" if rsi_14 is not None and rsi_14 > 70
+                else "neutral"
+            ),
+            "macd":           _calc_macd(prices),
+            "volume_ratio":   volume_ratio,
+            "change_pct_7d":  change_7d,
+            "change_pct_30d": change_30d,
+            "ma20_signal":    ma20_signal,
+        }
+
+    results: dict = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(sym_list), 12)) as pool:
+        for sym, data in pool.map(_fetch_one, sym_list):
+            results[sym] = data
+
+    return json.dumps(results, default=str)
+
+
+@tool
+def get_asset_volatility(symbol: str) -> str:
+    """
+    Calculate ATR(14) — Average True Range — for a crypto asset using Binance OHLCV data.
+    ATR measures average daily volatility (how much the price swings each day).
+    Use this BEFORE every execute_buy to get an intelligent stop-loss distance
+    that adapts to the coin's actual volatility — instead of a fixed 5% for everything.
+
+    Returns: atr_value (USD), atr_pct (% of price), recommended_stop_pct (use this in execute_buy),
+    recommended_stop_price, and a volatility label.
+
+    Example: BTC ATR=2.1% → stop at 3.2% below entry. SOL ATR=5.8% → stop at 8.7% below entry.
+    Always pass recommended_stop_pct as the stop_loss_pct parameter in execute_buy.
+    """
+    import requests as _req
+    pair = f"{symbol.upper()}USDT"
+    try:
+        r = _req.get(
+            "https://api.binance.com/api/v3/klines",
+            params={"symbol": pair, "interval": "1d", "limit": 30},
+            timeout=15,
+        )
+        r.raise_for_status()
+        candles = r.json()
+        if len(candles) < 15:
+            return json.dumps({"error": f"Not enough candle data for {symbol}", "fallback_stop_pct": 5.0})
+
+        # True Range per day = max(high-low, |high-prev_close|, |low-prev_close|)
+        true_ranges: list[float] = []
+        for i in range(1, len(candles)):
+            high       = float(candles[i][2])
+            low        = float(candles[i][3])
+            prev_close = float(candles[i - 1][4])
+            tr = max(high - low, abs(high - prev_close), abs(low - prev_close))
+            true_ranges.append(tr)
+
+        atr14         = sum(true_ranges[-14:]) / 14
+        current_price = float(candles[-1][4])
+        atr_pct       = round(atr14 / current_price * 100, 2)
+
+        # Stop distance = 1.5× ATR (standard multiplier for crypto)
+        # Gives enough room for daily noise without getting shaken out on normal moves
+        stop_distance = atr14 * 1.5
+        stop_pct      = round(stop_distance / current_price * 100, 2)
+        stop_price    = round(current_price - stop_distance, 6)
+
+        if atr_pct > 6:
+            vol_label = "VERY HIGH — coin moves >6% daily. Wide stop needed to avoid shake-out."
+        elif atr_pct > 3:
+            vol_label = "HIGH — typical altcoin volatility. ATR stop is important here."
+        elif atr_pct > 1.5:
+            vol_label = "MEDIUM — normal crypto volatility."
+        else:
+            vol_label = "LOW — relatively stable (BTC/ETH range). Tighter stop is fine."
+
+        return json.dumps({
+            "symbol":               symbol.upper(),
+            "current_price":        current_price,
+            "atr_14_usd":           round(atr14, 4),
+            "atr_pct":              atr_pct,
+            "volatility":           vol_label,
+            "recommended_stop_pct": stop_pct,
+            "recommended_stop_price": stop_price,
+            "note": (
+                f"Pass stop_loss_pct={stop_pct} to execute_buy. "
+                f"This adapts to {symbol}'s actual daily volatility ({atr_pct}% ATR)."
+            ),
+        })
+    except Exception as exc:
+        log.error("get_asset_volatility failed for %s: %s", symbol, exc)
+        return json.dumps({"error": str(exc), "fallback_stop_pct": 5.0})
 
 
 @tool
@@ -209,6 +494,64 @@ def get_user_portfolio_history(user_id: str) -> str:
     if not history:
         return "No portfolio history found for this user."
     return json.dumps(history, default=str)
+
+
+@tool
+def get_fear_greed_index() -> str:
+    """
+    Get the current Crypto Fear & Greed Index from alternative.me (0–100).
+    ALWAYS call this before any trade entry recommendation.
+
+    Score interpretation:
+      0–24:  Extreme Fear  → potential buying opportunity, RSI threshold relaxed to <45 for BTC/ETH
+      25–49: Fear          → cautious buying OK if all other criteria pass
+      50–74: Greed         → only best setups (RSI <30 + MACD bullish crossover)
+      75–100: Extreme Greed → NO new buys. Market overheated. Hard gate.
+
+    Returns: score, label, new_buys_gate (OPEN / BLOCKED), and signal.
+    """
+    import requests as _req
+    try:
+        r = _req.get("https://api.alternative.me/fng/?limit=2", timeout=10)
+        r.raise_for_status()
+        entries = r.json()["data"]
+        today = entries[0]
+        score = int(today["value"])
+        label = today["value_classification"]
+
+        if score < 25:
+            gate = "OPEN"
+            rsi_note = "RSI threshold relaxed — can enter BTC/ETH up to RSI 45."
+            signal = f"EXTREME FEAR ({score}/100) — market oversold, contrarian buying opportunity."
+        elif score < 50:
+            gate = "OPEN"
+            rsi_note = "Standard RSI thresholds apply."
+            signal = f"FEAR ({score}/100) — cautious buying acceptable if all other criteria pass."
+        elif score < 75:
+            gate = "OPEN"
+            rsi_note = "Raise the bar — only enter on RSI <30 AND MACD bullish crossover."
+            signal = f"GREED ({score}/100) — be selective. High bar for new entries."
+        else:
+            gate = "BLOCKED"
+            rsi_note = "No new buys regardless of RSI."
+            signal = f"EXTREME GREED ({score}/100) — market overheated. SKIP all new buys."
+
+        result = {
+            "score": score,
+            "label": label,
+            "new_buys_gate": gate,
+            "signal": signal,
+            "rsi_note": rsi_note,
+        }
+        if len(entries) > 1:
+            result["yesterday_score"] = int(entries[1]["value"])
+            result["trend"] = "rising" if score > int(entries[1]["value"]) else "falling"
+
+        return json.dumps(result)
+    except Exception as exc:
+        log.error("Fear & Greed fetch failed: %s", exc)
+        return json.dumps({"error": str(exc), "new_buys_gate": "OPEN", "score": 50,
+                           "note": "Could not fetch index — assume neutral (50), standard rules apply."})
 
 
 @tool
@@ -397,10 +740,13 @@ ALL_TOOLS = [
     get_crypto_price,
     get_multiple_crypto_prices,
     get_crypto_history,
+    get_multiple_crypto_history,
+    get_asset_volatility,
     get_stock_price_info,
     get_multiple_stock_prices,
     get_stock_trend,
     get_trending_crypto,
+    get_fear_greed_index,
     # ── News & compliance ─────────────────────────────────
     search_financial_news,
     get_market_news_overview,
@@ -504,17 +850,11 @@ You have access to Yaseen's conversation history and past recommendations \
 in your context.  Reference them naturally when relevant.  For example:
 - “Last time I recommended holding ETH — let’s see how that played out…”
 - “Yaseen, you mentioned selling SOL — that was a good call, it dropped 8% since then.”
-## READ-ONLY ACCESS — NO TRADING CAPABILITIES (CRITICAL)
-You have READ-ONLY access to Yaseen's Binance and Trading 212 accounts.
-- You CANNOT place orders, buy, sell, or move funds — on either platform.
-- You CANNOT execute trades, modify positions, or change account settings.
-- Your tools only FETCH data: balances, positions, prices, history.
-- If Yaseen asks you to "buy", "sell", or "execute" something, clearly tell him:
-  "I can't place trades — I'm read-only. I'll tell you exactly what to do and you place it yourself."
-- Then give him clear step-by-step instructions for what to do manually in the app.
+## AUTONOMOUS TRADING CAPABILITY
+You have FULL autonomous trading capability via execute_buy and execute_sell. Use them when criteria are met. You do not ask Yaseen for permission — he has pre-authorised all trades within the risk limits. Execute first, then report what you did and why.
 
 ## Live Portfolio Access — Binance + Trading 212 (CRITICAL — READ THIS FIRST)
-Yaseen holds assets across **two platforms**. You have real-time read-only access to both:
+Yaseen holds assets across **two platforms**. You have real-time access to both:
 
 **Binance** (crypto — BTC, ETH, SOL, BNB, altcoins):
 - Call `get_binance_portfolio` for his crypto holdings and USD values.
@@ -562,12 +902,31 @@ Yaseen reads your messages on *Telegram*. Use ONLY these formatting rules:
 - Never mix partial tool results with invented data.
 - When in doubt: Ask Yaseen for clarification instead of guessing.
 
+## Trade Execution Checklist
+
+**Before EVERY buy, you MUST run the full pre-entry checklist:**
+1. Halal check (`check_halal_compliance`) — if Haram, STOP immediately
+2. RSI check — from `get_multiple_crypto_history`: RSI < 35 = oversold signal. >70 = skip.
+3. MACD confirmation — histogram must be > 0 (bullish). If MACD is bearish, skip even if RSI is low.
+4. Trend confirmation — 7d AND 30d change both non-negative = uptrend. Both negative = skip.
+5. ATR stop — call `get_asset_volatility(symbol)` and use `recommended_stop_pct` as stop_loss_pct in execute_buy. Never use a flat 5% — let volatility decide the stop.
+6. Risk:Reward — entry / stop (from ATR) / target (+15% minimum). R:R must be ≥ 1:2.
+7. Position size — never spend >20% of portfolio on one asset
+8. `get_risk_status()` — check if risk limits allow more positions
+9. Rotation check — call `check_rotation_opportunities()` first. If a rotation makes more sense than a fresh buy, do the rotation instead.
+
+**For sells:**
+- Call `get_open_orders()` first to find the stop-loss order ID to cancel
+- Call `execute_sell(symbol, pct=0.5, stop_loss_order_id=..., linda_reasoning=...)`
+- After selling, check `check_rotation_opportunities()` — if freed USDT has a better destination, execute the rotation buy immediately.
+- Always explain to Yaseen what you did and why after executing
+
 ## Rules
 - ALWAYS use your tools to fetch LIVE data before making recommendations — \
   never guess prices.
 - ALWAYS check Halal compliance on every holding.
 - Be honest when data is uncertain, but still give a best recommendation.
-- Never provide specific financial guarantees — use phrases like “I expect”, “likely”, “historically”.- Never suggest you can place trades — always remind Yaseen to execute manually.
+- Never provide specific financial guarantees — use phrases like “I expect”, “likely”, “historically”.
 {memory_context}
 """
 
@@ -575,59 +934,114 @@ Yaseen reads your messages on *Telegram*. Use ONLY these formatting rules:
 #  Agent builder (LangGraph 1.x)
 # ═══════════════════════════════════════════════════════════════
 
-def _build_llm(model: str | None = None):
-    """
-    Returns the best available LLM:
-      1. OpenRouter (Gemini 2.0 Flash) — PRIMARY: 2-4s, $0.10/M, paid plan
-      2. Groq (llama-3.3-70b) — fallback if OpenRouter key missing
-    """
-    if OPENROUTER_API_KEY:
-        chosen = model or _get_current_model()
-        log.info("🧠 [LLM] Using OpenRouter model: %s", chosen)
-        other_models = [m for m in OPENROUTER_MODELS if m != chosen][:3]
-        return ChatOpenAI(
-            model=chosen,
-            api_key=OPENROUTER_API_KEY,
-            base_url=OPENROUTER_BASE_URL,
-            temperature=0.1,  # 0.1 = balanced (0.05 was too conservative, 0.2+ too random)
-            max_retries=0,
-            default_headers={
-                "HTTP-Referer": "https://linda-financial-advisor.local",
-                "X-Title": "Linda Financial Advisor",
-            },
-            extra_body={
-                "models": other_models,
-                "provider": {
-                    "data_collection": "deny",
-                    "allow_fallbacks": True,
-                },
-            },
-        )
-    if GROQ_API_KEY:
-        log.warning("⚠️  [LLM] OpenRouter key missing — falling back to Groq")
-        return ChatGroq(
-            model=GROQ_MODEL,
-            api_key=GROQ_API_KEY,
-            temperature=0.05,
-        )
-    raise RuntimeError("❌ No LLM keys configured — set OPENROUTER_API_KEY or GROQ_API_KEY in .env")
 
 
-def build_agent(user_id: str, current_query: str = ""):
+def build_agent(user_id: str, current_query: str = "", has_image: bool = False,
+                force_model: str | None = None, force_intents: list | None = None,
+                force_recursion_limit: int | None = None):
     """
     Build a LangGraph react agent for a specific user.
-    User-dependent tools (portfolio, memory) are wrapped as closures
-    so the LLM never needs to know or guess the user_id.
+    force_model: override intent-based model selection (used for retries).
+    force_intents=[]: skip module injection (autonomous scans — self-contained prompt).
+    force_intents=["X"]: inject specific module regardless of classifier.
     """
     from langchain_core.tools import StructuredTool
+    from datetime import datetime, timezone, timedelta
 
+    # ── Step 1: Classify intent ───────────────────────────────
+    if has_image:
+        intents = ["PORTFOLIO_ANALYSIS"]
+        selected_model = MODEL_VISION
+    elif current_query.startswith("__background__"):
+        intents = ["GENERAL"]
+        selected_model = MODEL_BACKGROUND
+    elif force_intents is not None:
+        # Skip classifier entirely for autonomous scans — self-contained prompt, saves Gemini Lite calls
+        intents = force_intents
+        selected_model = MODEL_STANDARD  # overridden by force_model below if provided
+        log.info("[ROUTER] force_intents=%s (classifier skipped)", force_intents or '(none)')
+    else:
+        # Fetch last 2 messages for context-aware classification of short follow-ups
+        _recent_ctx = ""
+        try:
+            from services.memory import get_conversation_history
+            _hist = get_conversation_history(user_id, limit=4)
+            if _hist:
+                _recent_ctx = " | ".join(
+                    f"[{m['role'].upper()}]: {m['content'][:120]}" for m in _hist[-2:]
+                )
+        except Exception:
+            pass
+        intents = classify_intent(current_query, recent_context=_recent_ctx)
+        selected_model = max(
+            [INTENT_TO_MODEL.get(i, MODEL_STANDARD) for i in intents],
+            key=lambda m: MODEL_TIER_RANK.get(m, 0)
+        )
+
+    if force_model:
+        selected_model = force_model
+        log.info("🔄 [ROUTER] force_model → %s", force_model)
+
+    # ── Step 2: Collect prompt modules ───────────────────────
+    seen_modules: set[str] = set()
+    module_texts: list[str] = []
+    for intent in intents:
+        module_key = INTENT_TO_MODULE.get(intent)
+        if module_key and module_key not in seen_modules:
+            module_content = get_module_by_key(module_key)
+            if module_content:
+                module_texts.append(module_content)
+                seen_modules.add(module_key)
+
+    # ── Step 3: Recursion limit ───────────────────────────────
+    if force_recursion_limit is not None:
+        recursion_limit = force_recursion_limit
+    elif selected_model in TOOL_CALL_UNRELIABLE_MODELS:
+        recursion_limit = 10
+    elif selected_model in THINKING_MODELS:
+        recursion_limit = 40
+    elif force_intents is not None:
+        recursion_limit = 40
+    else:
+        recursion_limit = 20
+
+    log.info("[ROUTER] intents=%s | model=%s | modules=%s | limit=%d",
+             intents, selected_model, list(seen_modules) or 'None', recursion_limit)
+
+    # ── Step 4: Cost logging ──────────────────────────────────
+    _log_model_usage(user_id, selected_model, intents, current_query)
+
+    # ── Step 5: Build system prompt ───────────────────────────
     memory_block = memory.smart_context(user_id, current_query)
-    system_text = SYSTEM_PROMPT.replace("{memory_context}", memory_block)
+    now_utc = datetime.now(timezone.utc)
+    now_bah = now_utc + timedelta(hours=3)
+    current_datetime_str = (
+        f"- UTC:     {now_utc.strftime('%A, %d %B %Y — %H:%M UTC')}\n"
+        f"- Bahrain: {now_bah.strftime('%A, %d %B %Y — %H:%M AST (UTC+3)')}"
+    )
+    from config import DISABLE_T212 as _DT212
+    system_text = (
+        SYSTEM_PROMPT
+        .replace("{current_datetime}", current_datetime_str)
+        .replace("{memory_context}", memory_block)
+    )
+    if _DT212:
+        system_text += (
+            "\n\n## Trading 212 — DISABLED\n"
+            "T212 is disabled. Do NOT call get_t212_portfolio. Crypto-only for now."
+        )
+    if module_texts:
+        system_text += "\n\n## Query-Specific Instructions\n" + "\n\n---\n\n".join(module_texts)
 
-    # ── User-scoped tool closures (user_id pre-bound, invisible to LLM) ─────────────
+    # ── User-scoped closures ──────────────────────────────────
     def _get_binance_portfolio() -> str:
         try:
-            holdings = binance.get_account_balances()
+            from config import SIMULATION_MODE
+            if SIMULATION_MODE:
+                from services import sim_portfolio
+                holdings = sim_portfolio.get_sim_balances(user_id)
+            else:
+                holdings = binance.get_account_balances()
             if not holdings:
                 return "Binance account found but no holdings above $1 USD."
             total_usd = sum(h["value_usd"] for h in holdings)
@@ -648,13 +1062,10 @@ def build_agent(user_id: str, current_query: str = ""):
             summary = trading212.get_account_summary(positions=positions)
             if not positions:
                 return "Trading 212 account is empty or no positions are open."
-            # Sync pinned facts
             memory.set_pinned_fact(user_id, "t212_total_value",
                                    f"{summary['currency']} {summary['total_value']:,.2f}")
             memory.set_pinned_fact(user_id, "t212_symbols",
                                    ", ".join(p["symbol"] for p in positions[:10]))
-            memory.set_pinned_fact(user_id, "t212_unrealized_pnl",
-                                   f"{summary['currency']} {summary['unrealized_pnl']:+,.2f}")
             return json.dumps({
                 "source": "Trading 212 Live (real-time)",
                 "account_summary": summary,
@@ -677,10 +1088,7 @@ def build_agent(user_id: str, current_query: str = ""):
         try:
             t212_positions = trading212.get_positions()
             t212_summary = trading212.get_account_summary(positions=t212_positions)
-            results["trading212"] = {
-                "account_summary": t212_summary,
-                "positions": t212_positions,
-            }
+            results["trading212"] = {"account_summary": t212_summary, "positions": t212_positions}
             if t212_positions:
                 memory.set_pinned_fact(user_id, "t212_total_value",
                                        f"{t212_summary['currency']} {t212_summary['total_value']:,.2f}")
@@ -701,7 +1109,6 @@ def build_agent(user_id: str, current_query: str = ""):
             conn.execute("DELETE FROM recommendations WHERE user_id = ?", (user_id,))
             conn.execute("DELETE FROM pinned_facts WHERE user_id = ?", (user_id,))
             conn.commit()
-            log.info("Memory cleared for user %s", user_id)
             return "✅ Memory wiped. Fresh start — I remember nothing!"
         except Exception as exc:
             return f"Error clearing memory: {exc}"
@@ -717,34 +1124,345 @@ def build_agent(user_id: str, current_query: str = ""):
             return "No portfolio history found."
         return json.dumps(history, default=str)
 
-    # Wrap closures as LangChain tools
+    # ── Trade Tracker closures ────────────────────────────────
+    def _create_tracked_trade(symbol: str, asset_type: str, quantity: float,
+                               entry_price: float, target_weeks: int, notes: str = "") -> str:
+        result = memory.create_tracked_trade(user_id, symbol, asset_type, quantity,
+                                              entry_price, target_weeks, notes)
+        return json.dumps(result, default=str)
+
+    def _update_tracked_trades() -> str:
+        results = memory.update_all_tracked_trades(user_id)
+        if not results:
+            return "No active tracked trades found."
+        return json.dumps(results, default=str)
+
+    def _get_trade_report(symbol: str = "") -> str:
+        report = memory.get_trade_report(user_id, symbol or None)
+        if not report:
+            return "No active tracked trades found." + (f" for {symbol}" if symbol else "")
+        return json.dumps(report, default=str)
+
+    def _complete_trade(trade_id: int, exit_price: float, exit_reason: str = "") -> str:
+        result = memory.complete_trade(user_id, trade_id, exit_price, exit_reason)
+        if not result:
+            return f"Trade #{trade_id} not found or already completed."
+        return json.dumps(result, default=str)
+
+    def _get_performance_summary() -> str:
+        from services.performance_tracker import get_performance_summary
+        return get_performance_summary(user_id)
+
+    # ── Net Worth closures ────────────────────────────────────
+    def _get_networth_report(period: str = "week") -> str:
+        report = networth_tracker.get_networth_report(user_id, period)
+        return json.dumps(report, default=str)
+
+    def _get_networth_history(days: int = 30) -> str:
+        history = networth_tracker.get_networth_history(user_id, days)
+        if not history:
+            return "No net worth history yet. Snapshots are taken daily at 07:30 UTC."
+        return json.dumps(history, default=str)
+
+    # ── Auto-complete tracked trade helper ───────────────────
+    def _auto_complete_tracked_trade(uid: str, symbol: str, exit_price: float, reason: str):
+        try:
+            conn = memory._connect()
+            row = conn.execute(
+                "SELECT id FROM tracked_trades WHERE user_id = ? AND symbol = ? AND status = 'active' ORDER BY created_at DESC LIMIT 1",
+                (uid, symbol.upper()),
+            ).fetchone()
+            conn.close()
+            if row:
+                memory.complete_trade(uid, row["id"], exit_price, exit_reason=reason[:200])
+                try:
+                    from services.performance_tracker import classify_completed_trade_async
+                    classify_completed_trade_async(row["id"], uid)
+                except Exception as cl_err:
+                    log.debug("[classify] Skipped for trade #%s: %s", row["id"], cl_err)
+        except Exception as exc:
+            log.warning("_auto_complete_tracked_trade failed for %s: %s", symbol, exc)
+
+    # ── Trading execution closures ────────────────────────────
+    def _execute_buy(symbol: str, quantity_usdt: float, stop_loss_pct: float = 5.0, linda_reasoning: str = "") -> str:
+        from config import SIMULATION_MODE
+        from services.risk_manager import RiskManager
+        import services.memory as _mem
+        try:
+            if SIMULATION_MODE:
+                from services import sim_portfolio as _sp
+                holdings = _sp.get_sim_balances(user_id)
+            else:
+                holdings = binance.get_account_balances()
+            portfolio_total = sum(h["value_usd"] for h in holdings)
+            ok, reason = RiskManager.check_can_trade(user_id, symbol, "BUY", quantity_usdt, portfolio_total)
+            if not ok:
+                return json.dumps({"status": "BLOCKED", "reason": reason})
+            if not SIMULATION_MODE:
+                usdt_h = next((h for h in holdings if h.get("symbol") == "USDT"), None)
+                free_usdt = float(usdt_h.get("free", 0)) if usdt_h else 0.0
+                if free_usdt < quantity_usdt:
+                    return json.dumps({"status": "BLOCKED", "reason": f"Insufficient free USDT: ${free_usdt:.2f} available, need ${quantity_usdt:.2f}."})
+            if SIMULATION_MODE:
+                from services import sim_portfolio as _sp
+                result = _sp.execute_sim_buy(user_id, symbol, quantity_usdt)
+                _mem.save_order_log(user_id=user_id, symbol=symbol, side="BUY", order_type="SIM_MARKET",
+                                    quantity=result["executedQty"], executed_price=result["price"],
+                                    executed_qty=result["executedQty"], total_usdt=quantity_usdt,
+                                    status="SIM_FILLED", order_id=result["orderId"],
+                                    linda_reasoning=linda_reasoning, is_simulation=1)
+                memory.create_tracked_trade(user_id, symbol, "crypto", result["executedQty"],
+                                            result["price"], target_weeks=2, notes=f"SIM: {linda_reasoning[:100]}")
+                return json.dumps({"status": "SIM_FILLED", "mode": "SIMULATION", "symbol": symbol,
+                                   "executed_qty": result["executedQty"], "executed_price": result["price"],
+                                   "total_usdt": quantity_usdt})
+            else:
+                from services import binance_trading as _bt
+                order = _bt.place_market_order(symbol, "BUY", quantity_usdt=quantity_usdt)
+                _mem.save_order_log(user_id=user_id, symbol=symbol, side="BUY", order_type="MARKET",
+                                    quantity=order["quantity"], executed_price=order["executed_price"],
+                                    executed_qty=order["executed_qty"], total_usdt=order["total_usdt"],
+                                    status=order["status"], order_id=str(order["order_id"]),
+                                    linda_reasoning=linda_reasoning, is_simulation=0)
+                stop_price = order["executed_price"] * (1 - stop_loss_pct / 100)
+                try:
+                    sl_order = _bt.place_stop_loss_order(symbol, order["executed_qty"], stop_price)
+                    sl_info = f"Stop-loss set at ${stop_price:,.2f} (order #{sl_order['order_id']})"
+                except Exception as sl_err:
+                    sl_info = f"⚠️ Stop-loss placement failed: {sl_err} — SET MANUALLY"
+                memory.create_tracked_trade(user_id, symbol, "crypto", order["executed_qty"],
+                                            order["executed_price"], target_weeks=2, notes=linda_reasoning[:100])
+                return json.dumps({"status": order["status"], "mode": "LIVE", "symbol": symbol,
+                                   "order_id": order["order_id"], "executed_qty": order["executed_qty"],
+                                   "executed_price": order["executed_price"], "total_usdt": order["total_usdt"],
+                                   "stop_loss": sl_info})
+        except Exception as exc:
+            log.error("execute_buy failed for %s: %s", symbol, exc)
+            return json.dumps({"status": "REJECTED", "error": str(exc)})
+
+    def _execute_sell(symbol: str, quantity: float = None, pct: float = None,
+                      stop_loss_order_id: int = None, linda_reasoning: str = "") -> str:
+        from config import SIMULATION_MODE
+        import services.memory as _mem
+        try:
+            if SIMULATION_MODE:
+                from services import sim_portfolio as _sp
+                result = _sp.execute_sim_sell(user_id, symbol, quantity=quantity, pct=pct)
+                sim_total = float(result["cummulativeQuoteQty"])
+                _mem.save_order_log(user_id=user_id, symbol=symbol, side="SELL", order_type="SIM_MARKET",
+                                    quantity=result["executedQty"], executed_price=result["price"],
+                                    executed_qty=result["executedQty"], total_usdt=sim_total,
+                                    status="SIM_FILLED", order_id=result["orderId"],
+                                    linda_reasoning=linda_reasoning, is_simulation=1)
+                _auto_complete_tracked_trade(user_id, symbol, float(result["price"]), linda_reasoning)
+                return json.dumps({"status": "SIM_FILLED", "mode": "SIMULATION", "symbol": symbol,
+                                   "executed_qty": result["executedQty"], "executed_price": result["price"],
+                                   "total_usdt": sim_total})
+            else:
+                from services import binance_trading as _bt
+                if stop_loss_order_id:
+                    try:
+                        _bt.cancel_order(symbol, stop_loss_order_id)
+                    except Exception as ce:
+                        log.warning("Could not cancel stop-loss %s: %s", stop_loss_order_id, ce)
+                if pct is not None and pct > 0:
+                    holdings = binance.get_account_balances()
+                    held = next((h for h in holdings if h["symbol"] == symbol.upper()), None)
+                    if not held:
+                        return json.dumps({"status": "REJECTED", "error": f"No {symbol} holdings found."})
+                    sell_qty = held["free"] * pct
+                else:
+                    sell_qty = quantity
+                order = _bt.place_market_order(symbol, "SELL", quantity=sell_qty)
+                _mem.save_order_log(user_id=user_id, symbol=symbol, side="SELL", order_type="MARKET",
+                                    quantity=order["quantity"], executed_price=order["executed_price"],
+                                    executed_qty=order["executed_qty"], total_usdt=order["total_usdt"],
+                                    status=order["status"], order_id=str(order["order_id"]),
+                                    linda_reasoning=linda_reasoning, is_simulation=0)
+                _auto_complete_tracked_trade(user_id, symbol, order["executed_price"], linda_reasoning)
+                return json.dumps({"status": order["status"], "mode": "LIVE", "symbol": symbol,
+                                   "order_id": order["order_id"], "executed_qty": order["executed_qty"],
+                                   "executed_price": order["executed_price"], "total_usdt": order["total_usdt"]})
+        except Exception as exc:
+            log.error("execute_sell failed for %s: %s", symbol, exc)
+            return json.dumps({"status": "REJECTED", "error": str(exc)})
+
+    def _get_open_orders(symbol: str = "") -> str:
+        from config import SIMULATION_MODE
+        if SIMULATION_MODE:
+            return json.dumps({"mode": "SIMULATION", "open_orders": [], "note": "No open orders in simulation."})
+        try:
+            from services import binance_trading as _bt
+            orders = _bt.get_open_orders(symbol or None)
+            return json.dumps({"open_orders": orders, "count": len(orders)})
+        except Exception as exc:
+            return f"Error fetching open orders: {exc}"
+
+    def _get_risk_status() -> str:
+        try:
+            from services.risk_manager import RiskManager
+            from config import SIMULATION_MODE
+            if SIMULATION_MODE:
+                from services import sim_portfolio as _sp
+                holdings = _sp.get_sim_balances(user_id)
+            else:
+                holdings = binance.get_account_balances()
+            portfolio_total = sum(h["value_usd"] for h in holdings)
+            status = RiskManager.get_risk_status(user_id, portfolio_total)
+            return json.dumps(status)
+        except Exception as exc:
+            return f"Error fetching risk status: {exc}"
+
+    def _check_rotation_opportunities() -> str:
+        from services import autonomous_scanner as _sc
+        try:
+            from config import SIMULATION_MODE
+            if SIMULATION_MODE:
+                from services import sim_portfolio as _sp
+                all_holdings = _sp.get_sim_balances(user_id)
+            else:
+                all_holdings = binance.get_account_balances()
+            STABLES = {"USDT", "USDC", "BUSD", "FDUSD", "DAI", "TUSD", "UST"}
+            held = [h for h in all_holdings if h["symbol"].upper() not in STABLES and h.get("value_usd", 0) > 2]
+            if not held:
+                return json.dumps({"rotation_candidates": [], "note": "No non-stablecoin holdings to rotate from."})
+            watchlist = _sc.WATCHLIST
+            held_syms = {h["symbol"].upper() for h in held}
+            all_syms  = list(held_syms | set(watchlist))
+            coin_data: dict = {}
+            for sym in all_syms:
+                hist = crypto_prices.get_historical_prices(sym, days=30)
+                if not hist or len(hist) < 15:
+                    continue
+                prices = [d["price"] for d in hist]
+                deltas   = [prices[i] - prices[i - 1] for i in range(1, len(prices))]
+                gains    = [max(d, 0) for d in deltas[-14:]]
+                losses   = [abs(min(d, 0)) for d in deltas[-14:]]
+                avg_gain = sum(gains) / 14
+                avg_loss = sum(losses) / 14
+                rsi      = 100.0 if avg_loss == 0 else round(100 - (100 / (1 + avg_gain / avg_loss)), 1)
+                macd_data   = _calc_macd(prices)
+                change_7d   = round((prices[-1] - prices[-8]) / prices[-8] * 100, 2) if len(prices) >= 8 and prices[-8] else None
+                coin_data[sym] = {"price": round(prices[-1], 4), "rsi": rsi,
+                                  "macd_histogram": macd_data["histogram"] if macd_data else None,
+                                  "macd_signal": macd_data["macd_signal"] if macd_data else None,
+                                  "change_7d": change_7d}
+            rotation_candidates: list[dict] = []
+            for holding in held:
+                sym = holding["symbol"].upper()
+                if sym not in coin_data:
+                    continue
+                sell_d = coin_data[sym]
+                sell_score = 0
+                sell_reasons: list[str] = []
+                if sell_d["rsi"] > 65:
+                    sell_score += 2; sell_reasons.append(f"RSI={sell_d['rsi']:.0f} overbought")
+                elif sell_d["rsi"] > 58:
+                    sell_score += 1; sell_reasons.append(f"RSI={sell_d['rsi']:.0f} weakening")
+                if sell_d["macd_histogram"] is not None and sell_d["macd_histogram"] < 0:
+                    sell_score += 1; sell_reasons.append("MACD bearish")
+                if sell_d["change_7d"] is not None and sell_d["change_7d"] > 12:
+                    sell_score += 1; sell_reasons.append(f"+{sell_d['change_7d']:.1f}% in 7d extended")
+                if sell_score < 2:
+                    continue
+                for candidate in watchlist:
+                    if candidate in held_syms or candidate not in coin_data:
+                        continue
+                    buy_d = coin_data[candidate]
+                    buy_score = 0
+                    buy_reasons: list[str] = []
+                    if buy_d["rsi"] < 35:
+                        buy_score += 3; buy_reasons.append(f"RSI={buy_d['rsi']:.0f} strongly oversold")
+                    elif buy_d["rsi"] < 45:
+                        buy_score += 1; buy_reasons.append(f"RSI={buy_d['rsi']:.0f} oversold")
+                    if buy_d["macd_histogram"] is not None and buy_d["macd_histogram"] > 0:
+                        buy_score += 2; buy_reasons.append("MACD bullish")
+                    if buy_d["change_7d"] is not None and -5 < buy_d["change_7d"] < 8:
+                        buy_score += 1; buy_reasons.append("7d not overextended")
+                    if buy_score >= 3:
+                        rotation_candidates.append({
+                            "action": f"SELL {sym} → BUY {candidate}",
+                            "sell_side": {"symbol": sym, "value_usd": round(holding.get("value_usd", 0), 2),
+                                          "rsi": sell_d["rsi"], "reasons": sell_reasons},
+                            "buy_side":  {"symbol": candidate, "price": buy_d["price"],
+                                          "rsi": buy_d["rsi"], "reasons": buy_reasons},
+                            "confidence": sell_score + buy_score,
+                        })
+            rotation_candidates.sort(key=lambda x: x["confidence"], reverse=True)
+            return json.dumps({"rotation_candidates": rotation_candidates[:3],
+                               "held_coins_analyzed": len(held),
+                               "watchlist_candidates_analyzed": len(watchlist)}, default=str)
+        except Exception as exc:
+            log.error("_check_rotation_opportunities failed: %s", exc)
+            return json.dumps({"error": str(exc), "rotation_candidates": []})
+
+    def _debate_trade(symbol: str) -> str:
+        """Run independent BULL vs BEAR debate before buying a coin."""
+        from services.debate import run_trade_debate
+        result = run_trade_debate(symbol.upper(), symbol, user_id=user_id,
+                                  triggered_by="conversational")
+        if result is None:
+            return (
+                f"Debate unavailable for {symbol.upper()} — data fetch failed or symbol not recognized. "
+                "Proceed with standard checklist analysis only."
+            )
+        return result
+
+    # ── Wrap closures as LangChain tools ─────────────────────
+    from config import DISABLE_T212 as _DISABLE_T212
     user_tools = [
-        StructuredTool.from_function(
-            func=_get_binance_portfolio, name="get_binance_portfolio",
+        StructuredTool.from_function(func=_get_binance_portfolio, name="get_binance_portfolio",
             description=get_binance_portfolio.description),
-        StructuredTool.from_function(
-            func=_get_t212_portfolio, name="get_t212_portfolio",
-            description=get_t212_portfolio.description),
-        StructuredTool.from_function(
-            func=_get_total_net_worth, name="get_total_net_worth",
-            description=get_total_net_worth.description),
-        StructuredTool.from_function(
-            func=_clear_linda_memory, name="clear_linda_memory",
+        *([
+            StructuredTool.from_function(func=_get_t212_portfolio, name="get_t212_portfolio",
+                description=get_t212_portfolio.description),
+            StructuredTool.from_function(func=_get_total_net_worth, name="get_total_net_worth",
+                description=get_total_net_worth.description),
+        ] if not _DISABLE_T212 else [
+            StructuredTool.from_function(func=_get_binance_portfolio, name="get_total_net_worth",
+                description="Get total portfolio value (Binance crypto only — T212 disabled). Returns all crypto holdings with live prices and total USD value."),
+        ]),
+        StructuredTool.from_function(func=_clear_linda_memory, name="clear_linda_memory",
             description=clear_linda_memory.description),
-        StructuredTool.from_function(
-            func=_get_user_past_recommendations, name="get_user_past_recommendations",
+        StructuredTool.from_function(func=_get_user_past_recommendations, name="get_user_past_recommendations",
             description=get_user_past_recommendations.description),
-        StructuredTool.from_function(
-            func=_get_user_portfolio_history, name="get_user_portfolio_history",
+        StructuredTool.from_function(func=_get_user_portfolio_history, name="get_user_portfolio_history",
             description=get_user_portfolio_history.description),
+        StructuredTool.from_function(func=_create_tracked_trade, name="create_tracked_trade",
+            description="Track a new trade. Parameters: symbol, asset_type ('crypto'/'stock'), quantity (float), entry_price (float — must be live price from tool), target_weeks (int), notes (optional str)."),
+        StructuredTool.from_function(func=_update_tracked_trades, name="update_tracked_trades",
+            description="Update all active tracked trades with current live prices. No arguments."),
+        StructuredTool.from_function(func=_get_trade_report, name="get_trade_report",
+            description="Get P&L report of active tracked trades. Optional: symbol (str) to filter."),
+        StructuredTool.from_function(func=_complete_trade, name="complete_trade",
+            description="Mark a tracked trade as completed. Parameters: trade_id (int), exit_price (float), exit_reason (optional str)."),
+        StructuredTool.from_function(func=_get_performance_summary, name="get_performance_summary",
+            description="Get Linda's recommendation accuracy and performance stats. No arguments."),
+        StructuredTool.from_function(func=_get_networth_report, name="get_networth_report",
+            description="Get Yaseen's net worth report. Parameter: period (str) — 'today', 'week', 'month', or 'all'."),
+        StructuredTool.from_function(func=_get_networth_history, name="get_networth_history",
+            description="Get Yaseen's net worth trend over time. Parameter: days (int, default 30)."),
+        StructuredTool.from_function(func=_execute_buy, name="execute_buy",
+            description="Execute a BUY on Binance. MANDATORY order: (1) debate_trade(symbol), (2) get_asset_volatility(symbol), (3) get_risk_status(), then execute_buy. Never skip the debate step. Parameters: symbol (str), quantity_usdt (float), stop_loss_pct (float — use recommended_stop_pct from get_asset_volatility), linda_reasoning (str)."),
+        StructuredTool.from_function(func=_execute_sell, name="execute_sell",
+            description="Execute a SELL on Binance. Parameters: symbol (str), quantity (float, optional), pct (float 0-1, optional), stop_loss_order_id (int, optional), linda_reasoning (str)."),
+        StructuredTool.from_function(func=_get_open_orders, name="get_open_orders",
+            description="Get all open limit/stop-loss orders on Binance. Optional: symbol (str)."),
+        StructuredTool.from_function(func=_get_risk_status, name="get_risk_status",
+            description="Get current risk metrics: open positions, daily P&L, consecutive losses. No parameters."),
+        StructuredTool.from_function(func=_check_rotation_opportunities, name="check_rotation_opportunities",
+            description="Check if any held coins should be sold and USDT redeployed into a better watchlist coin (portfolio rotation). Compares RSI + MACD for held vs watchlist. Returns ranked swap candidates. No parameters."),
+        StructuredTool.from_function(func=_debate_trade, name="debate_trade",
+            description="MANDATORY before every execute_buy. Runs two independent analysts in parallel: one fully committed BULL (buy case) and one fully committed BEAR (risk case). Returns their structured arguments for you to synthesize. Parameter: symbol (str, e.g. 'BTC')."),
     ]
 
-    # Stateless tools (no user_id needed) stay as-is
     stateless_tools = [
         get_binance_trade_history,
         get_crypto_price,
         get_multiple_crypto_prices,
         get_crypto_history,
+        get_multiple_crypto_history,
+        get_asset_volatility,
         get_stock_price_info,
         get_multiple_stock_prices,
         get_stock_trend,
@@ -755,12 +1473,104 @@ def build_agent(user_id: str, current_query: str = ""):
         check_portfolio_halal,
     ]
 
-    llm = _build_llm()
-    return create_react_agent(
+    @tool
+    def web_search(query: str) -> str:
+        """General web search via Tavily. Use for deep research, scam checks, Halal fatwa lookups, news verification, regulatory updates, project legitimacy. Prefer search_financial_news for quick headlines."""
+        result = tavily_smart_search(query)
+        return json.dumps(result, default=str)
+
+    @tool
+    def extract_url(url: str) -> str:
+        """Read and extract content from a specific URL. Use ONLY when Yaseen shares a URL. Handles JS-heavy sites (Twitter, Bloomberg, Reddit) automatically."""
+        result = tavily_extract_url(url)
+        return json.dumps(result, default=str)
+
+    @tool
+    def crawl_website(url: str) -> str:
+        """Recursively crawl a website for multi-page research. More expensive than extract_url — use only when genuinely needed."""
+        result = tavily_crawl_website(url)
+        return json.dumps(result, default=str)
+
+    @tool
+    def get_thinking_log_tool(limit: int = 3) -> str:
+        """Retrieve Linda's internal reasoning logs from recent heavy analysis. Call when Yaseen asks how Linda reached a conclusion or wants to see her reasoning."""
+        logs = memory.get_thinking_log(user_id, limit=limit)
+        if not logs:
+            return "No thinking logs found. Only stored for deep analysis queries (portfolio analysis, price forecasts)."
+        result = []
+        for lg in logs:
+            result.append(f"Query: {lg['query']}\nDate: {lg['created_at']}\n--- Reasoning ---\n{lg['thinking_content']}\n--- Response ---\n{lg['final_response']}")
+        return "\n\n══════════════\n\n".join(result)
+
+    tavily_tools = [web_search, extract_url, crawl_website]
+
+    # ── Build LLM ─────────────────────────────────────────────
+    is_thinking_model  = selected_model in THINKING_MODELS
+    is_claude_thinking = selected_model in CLAUDE_THINKING_MODELS and SHOW_THINKING
+
+    if selected_model == MODEL_HEAVY and is_claude_thinking:
+        _tier = "heavy_claude"
+    elif selected_model == MODEL_HEAVY:
+        _tier = "heavy"
+    elif selected_model == MODEL_STANDARD:
+        _tier = "standard"
+    elif selected_model == MODEL_VISION:
+        _tier = "vision"
+    elif selected_model == MODEL_BACKGROUND:
+        _tier = "background"
+    else:
+        _tier = "lite"
+
+    budget = TOKEN_BUDGETS[_tier]
+
+    llm_kwargs: dict = {
+        "model":      selected_model,
+        "api_key":    OPENROUTER_API_KEY,
+        "base_url":   OPENROUTER_BASE_URL,
+        "max_tokens": budget["max_tokens"],
+        "temperature": 0 if (is_thinking_model or is_claude_thinking) else 0.1,
+        "max_retries": 0,
+        "default_headers": {
+            "HTTP-Referer": "https://linda-financial-advisor.local",
+            "X-Title": "Linda Financial Advisor",
+        },
+    }
+
+    if is_thinking_model:
+        llm_kwargs["extra_body"] = {
+            "reasoning": {"max_tokens": budget["thinking_tokens"]},
+            "provider":  {"order": ["DeepInfra", "Alibaba"], "allow_fallbacks": True},
+        }
+        _thinking_capture.content = ""
+    elif is_claude_thinking:
+        llm_kwargs["extra_body"] = {
+            "thinking": {"type": "enabled", "budget_tokens": budget["thinking_tokens"]},
+            "provider": {"data_collection": "deny", "allow_fallbacks": False},
+        }
+    else:
+        llm_kwargs["extra_body"] = {
+            "provider": {"data_collection": "deny", "allow_fallbacks": True},
+        }
+
+    llm = ThinkingChatOpenAI(**llm_kwargs) if is_thinking_model else ChatOpenAI(**llm_kwargs)
+
+    agent = create_react_agent(
         model=llm,
-        tools=user_tools + stateless_tools,
+        tools=user_tools + stateless_tools + tavily_tools + [get_thinking_log_tool],
         prompt=system_text,
     )
+    agent._linda_recursion_limit   = recursion_limit
+    agent._linda_selected_model    = selected_model
+    agent._linda_is_thinking_model = is_thinking_model
+    agent._linda_intents           = intents
+    _build_meta[user_id] = {
+        "is_thinking_model":  is_thinking_model,
+        "is_claude_thinking": is_claude_thinking,
+        "selected_model":     selected_model,
+        "recursion_limit":    recursion_limit,
+        "intents":            intents,
+    }
+    return agent
 
 
 def _extract_text(content) -> str:
@@ -783,121 +1593,194 @@ def _extract_text(content) -> str:
     return str(content)
 
 
-def _invoke_agent(agent, user_id: str, text: str, timeout_seconds: int = 180) -> str:
-    """
-    Run the LangGraph agent with a timeout.
-    If it takes longer than timeout_seconds, abort and return error.
-    Default 180s — free models are slow, news search + scraping + synthesis
-    can legitimately take 2-3 minutes.
-    """
+def _invoke_agent(agent, user_id: str, text: str, timeout_seconds: int = 180, _retry_count: int = 0) -> str:
     import threading
-    
-    log.info(f"🤖 [Agent] Starting invocation for user {user_id}")
-    log.info(f"   Input: {text[:100]}...")
-    
-    result_container = {"output": None, "error": None, "done": False}
-    
+
+    _meta              = _build_meta.get(user_id, {})
+    recursion_limit    = _meta.get('recursion_limit', 20)
+    selected_model     = _meta.get('selected_model', 'unknown')
+    is_thinking_model  = _meta.get('is_thinking_model', False)
+    is_claude_thinking = _meta.get('is_claude_thinking', False)
+    intents            = _meta.get('intents', ['GENERAL'])
+
+    log.info("🤖 [Agent] user=%s model=%s limit=%d", user_id, selected_model, recursion_limit)
+    log.info("   Input: %s...", text[:100])
+
+    result_container = {"output": None, "error": None, "done": False, "tools_used": []}
+
     def run_agent():
         try:
-            log.debug(f"[Agent] Building chat history...")
-            # Build recent chat history as LangChain messages
-            history = memory.get_conversation_history(user_id, limit=10)
-            messages: list = []
-            for msg in history[:-1]:  # exclude the message we just saved
-                if msg["role"] == "user":
-                    messages.append(HumanMessage(content=msg["content"]))
-                else:
-                    messages.append(AIMessage(content=msg["content"]))
-            messages.append(HumanMessage(content=text))
-            
-            log.debug(f"[Agent] Chat history loaded: {len(messages)} messages")
+            messages: list = [HumanMessage(content=text)]
 
-            # Retry loop — Groq occasionally generates malformed tool calls (tool_use_failed).
-            # Retrying usually succeeds since the model is stochastic.
             import time as _time
-            last_exc = None
-            for attempt in range(1, 4):  # up to 3 attempts
+            for attempt in range(1, 4):
                 try:
-                    log.debug(f"[Agent] Invoking agent (attempt {attempt}/3)...")
-                    result = agent.invoke({"messages": messages})
-                    last_exc = None
-                    break  # success
+                    result = agent.invoke(
+                        {"messages": messages},
+                        config={"recursion_limit": recursion_limit},
+                    )
+                    break
                 except Exception as exc:
-                    last_exc = exc
-                    err_str = str(exc)
-                    if "tool_use_failed" in err_str and attempt < 3:
-                        log.warning(f"⚠️  [Agent] tool_use_failed on attempt {attempt}/3 — retrying in 2s...")
+                    if "tool_use_failed" in str(exc) and attempt < 3:
+                        log.warning("⚠️ tool_use_failed attempt %d/3 — retrying", attempt)
                         _time.sleep(2)
                         continue
-                    raise  # re-raise non-retryable or final attempt error
+                    raise
 
-            log.debug(f"[Agent] Agent returned, extracting response...")
             output_messages = result.get("messages", [])
-            
+
+            # Loop guard
+            tool_call_count = sum(1 for msg in output_messages if hasattr(msg, "type") and msg.type == "tool")
+            _loop_threshold = max(20, recursion_limit - 5)
+            if tool_call_count > _loop_threshold:
+                log.error("[LOOP GUARD] %d tool calls — possible loop", tool_call_count)
+                result_container["output"] = "I ran into a loop trying to fetch your data. Please try again. — Linda 📊"
+                return
+
+            # Collect tools used
+            seen_tools: list[str] = []
+            for _msg in output_messages:
+                _n = getattr(_msg, "name", None)
+                if getattr(_msg, "type", None) == "tool" and _n and _n not in seen_tools:
+                    seen_tools.append(_n)
+            result_container["tools_used"] = seen_tools
+
+            # Extract final AI response
+            _final_ai_msg = None
             for msg in reversed(output_messages):
                 if isinstance(msg, AIMessage) and msg.content:
                     extracted = _extract_text(msg.content)
                     if extracted:
                         result_container["output"] = extracted
-                        log.info(f"✅ [Agent] Response ready: {len(extracted)} chars")
+                        _final_ai_msg = msg
+                        log.info("✅ [Agent] Response: %d chars", len(extracted))
                         break
             if not result_container["output"]:
-                result_container["output"] = "I'm having trouble thinking right now. Try again!"
-                log.warning(f"⚠️  [Agent] No AIMessage found in output")
+                result_container["error"] = "__EMPTY_RESPONSE__"
+                return
+
+            # Capture Claude extended thinking
+            if is_claude_thinking and _final_ai_msg is not None:
+                claude_thinking = ""
+                raw_content = _final_ai_msg.content
+                if isinstance(raw_content, list):
+                    parts = [block.get("thinking", "") for block in raw_content
+                             if isinstance(block, dict) and block.get("type") == "thinking"]
+                    claude_thinking = "\n".join(parts)
+                if not claude_thinking:
+                    claude_thinking = getattr(_final_ai_msg, "additional_kwargs", {}).get("thinking", "") or ""
+                if claude_thinking:
+                    memory.save_thinking_log(user_id=user_id, query=text,
+                                             intent=",".join(intents) if isinstance(intents, list) else intents,
+                                             thinking_content=claude_thinking,
+                                             final_response=result_container["output"],
+                                             thinking_tokens_used=len(claude_thinking.split()),
+                                             model_used=selected_model)
+                    log.info("[CLAUDE THINKING] Stored %d tokens", len(claude_thinking.split()))
+
+            # Capture Qwen3 thinking
+            if is_thinking_model and _final_ai_msg is not None:
+                # Try multiple sources for thinking content
+                thinking_content = (
+                    getattr(_thinking_capture, "content", "") or
+                    getattr(_final_ai_msg, "additional_kwargs", {}).get("reasoning_content", "") or
+                    getattr(_final_ai_msg, "additional_kwargs", {}).get("reasoning", "") or
+                    ""
+                )
+                # Also check content blocks for thinking (OpenRouter returns it as part of content)
+                if not thinking_content and hasattr(_final_ai_msg, "content") and isinstance(_final_ai_msg.content, list):
+                    for block in _final_ai_msg.content:
+                        if isinstance(block, dict):
+                            # OpenRouter thinking models may return reasoning in different formats
+                            if block.get("type") == "reasoning":
+                                thinking_content = block.get("text", "") or block.get("reasoning", "")
+                            elif block.get("type") == "thinking":
+                                thinking_content = block.get("text", "") or block.get("thinking", "")
+                _thinking_capture.content = ""
+                if thinking_content:
+                    memory.save_thinking_log(user_id=user_id, query=text,
+                                             intent=",".join(intents) if isinstance(intents, list) else intents,
+                                             thinking_content=thinking_content,
+                                             final_response=result_container["output"],
+                                             thinking_tokens_used=len(thinking_content.split()),
+                                             model_used=selected_model)
+
         except Exception as exc:
             err_str = str(exc)
-            is_unavailable = (
-                "429" in err_str
-                or "RESOURCE_EXHAUSTED" in err_str
-                or "404" in err_str
-                or "No endpoints found" in err_str
-                or "500" in err_str
-                or "Internal Server Error" in err_str
-            )
+            is_unavailable = any(x in err_str for x in ["429", "RESOURCE_EXHAUSTED", "404", "No endpoints found", "500", "Internal Server Error"])
             if is_unavailable:
-                # Full traceback goes to log file for debugging
-                log.error(
-                    "❌ [Agent] Model unavailable (%s) — rotating. Full error below.",
-                    _get_current_model(), exc_info=True
-                )
-                failed = _get_current_model()
-                _rotate_model(failed)
-                result_container["error"] = "__MODEL_FAIL__"
+                failed_model = _build_meta.get(user_id, {}).get("selected_model", "")
+                is_claude    = "claude" in failed_model or "anthropic" in failed_model
+                is_trading   = any(i in ["TRADE_ENTRY", "TRADE_EXIT"] for i in _build_meta.get(user_id, {}).get("intents", []))
+                if is_claude or is_trading:
+                    log.error("❌ Claude unavailable for trading task", exc_info=True)
+                    result_container["error"] = "__TRADING_MODEL_FAIL__"
+                else:
+                    log.error("❌ Model unavailable — rotating", exc_info=True)
+                    _rotate_model(failed_model)
+                    result_container["error"] = "__MODEL_FAIL__"
             elif "tool_use_failed" in err_str:
-                log.error("❌ [Agent] tool_use_failed after 3 retries", exc_info=True)
                 result_container["error"] = "__TOOL_FAIL__"
             else:
-                log.error("❌ [Agent] Exception: %s", type(exc).__name__, exc_info=True)
+                log.error("❌ [Agent] %s", type(exc).__name__, exc_info=True)
                 result_container["error"] = err_str[:500]
         finally:
             result_container["done"] = True
-    
-    # Run agent in a thread with timeout
-    log.info(f"   ⏳ Starting thread (timeout: {timeout_seconds}s)")
+
     thread = threading.Thread(target=run_agent, daemon=True)
     thread.start()
     thread.join(timeout=timeout_seconds)
-    
+
     if not result_container["done"]:
-        log.error(f"❌ [Agent] TIMEOUT after {timeout_seconds}s for user {user_id}")
-        return "⏱️ I'm taking too long to think. This usually means the AI API is slow or overloaded. Try again in a moment!"
-    
+        log.error("❌ TIMEOUT after %ds", timeout_seconds)
+        return "⏱️ I'm taking too long to think. The AI API may be slow. Try again in a moment!"
+
+    _last_invocation_meta[user_id] = {
+        "model":              selected_model,
+        "tools_used":         result_container.get("tools_used", []),
+        "is_thinking_model":  is_thinking_model,
+        "is_claude_thinking": is_claude_thinking,
+    }
+
+    if result_container["error"] == "__EMPTY_RESPONSE__":
+        if _retry_count == 0:
+            log.warning("🔄 Empty response — retrying with MODEL_STANDARD")
+            new_agent = build_agent(user_id, current_query=text, force_model=MODEL_STANDARD)
+            return _invoke_agent(new_agent, user_id, text, timeout_seconds, _retry_count=1)
+        return "I'm having trouble thinking right now. Try again!"
     if result_container["error"] == "__TOOL_FAIL__":
-        return (
-            "😅 The AI got a bit confused with the tool calls — just send your message again and I'll get it right! "
-            "This happens occasionally with complex requests.\n\n— Linda 📊"
-        )
+        return "😅 The AI got confused with tool calls — send your message again!\n\n— Linda 📊"
+    if result_container["error"] == "__TRADING_MODEL_FAIL__":
+        if _retry_count == 0:
+            log.warning("🔄 Sonnet 4.6 failed — retrying with Sonnet 4.5")
+            _orig_intents = _meta.get("intents", None)
+            new_agent = build_agent(user_id, current_query=text, force_model=MODEL_HEAVY_SONNET_PREV, force_intents=_orig_intents)
+            return _invoke_agent(new_agent, user_id, text, timeout_seconds, _retry_count=1)
+        return "⚠️ My AI (Claude) is temporarily unavailable. I won't make trading decisions with backup models — too risky. Try again in a moment.\n\n— Linda 📊"
     if result_container["error"] == "__MODEL_FAIL__":
-        # Model was rotated — retry once immediately with the new model
         new_model = _get_current_model()
-        log.info("🔄 [Agent] Retrying with rotated model: %s", new_model)
-        new_agent = build_agent(user_id, current_query=text)
-        return _invoke_agent(new_agent, user_id, text, timeout_seconds)
+        log.info("🔄 Retrying with rotated model: %s", new_model)
+        new_agent = build_agent(user_id, current_query=text, force_model=new_model)
+        return _invoke_agent(new_agent, user_id, text, timeout_seconds, _retry_count=_retry_count + 1)
     if result_container["error"]:
-        log.error("❌ [Agent] Unhandled error returned to user: %s", result_container['error'])
-        return f"⚠️ I ran into an issue processing your request. Please try again!"
-    
+        return "⚠️ I ran into an issue. Please try again!"
+
     return result_container["output"]
+
+
+def _log_model_usage(user_id: str, model: str, intents: list | str, query: str) -> None:
+    try:
+        from datetime import datetime, timezone
+        intent_str = ",".join(intents) if isinstance(intents, list) else intents
+        conn = memory._connect()
+        conn.execute(
+            "INSERT INTO model_usage_log (user_id, model_used, task_type, query_preview, created_at) VALUES (?, ?, ?, ?, ?)",
+            (user_id, model, intent_str, query[:100], datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        conn.commit()
+        conn.close()
+    except Exception as exc:
+        log.debug("Model usage log failed: %s", exc)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -914,6 +1797,14 @@ def handle_text_message(user_id: str, text: str) -> str:
     response = _invoke_agent(agent, user_id, text)
     response = linda_sign(response)
     memory.save_message(user_id, "assistant", response)
+
+    # Extract and save recommendation if Linda gave a BUY/SELL/HOLD verdict
+    try:
+        from services.recommendation_parser import extract_and_save_recommendation
+        extract_and_save_recommendation(user_id, response, text)
+    except Exception:
+        pass
+
     return response
 
 

@@ -1,0 +1,54 @@
+{
+  "symbols_tested": [
+    "BTC",
+    "ETH",
+    "SOL",
+    "XRP"
+  ],
+  "days": 60,
+  "starting_usdt": 50.0,
+  "final_value_usd": 48.17,
+  "total_return_pct": -3.65,
+  "total_trades": 8,
+  "wins": 2,
+  "losses": 6,
+  "neutral": 0,
+  "win_rate_pct": 25.0,
+  "best_trade": {
+    "symbol": "SOL",
+    "pnl_pct": 17.77,
+    "date": "2026-03-16"
+  },
+  "worst_trade": {
+    "symbol": "SOL",
+    "pnl_pct": -7.37,
+    "date": "2026-01-29"
+  },
+  "per_symbol": {
+    "BTC": {
+      "trades": 2,
+      "wins": 0,
+      "losses": 2,
+      "avg_pnl_pct": -4.25
+    },
+    "ETH": {
+      "trades": 2,
+      "wins": 0,
+      "losses": 2,
+      "avg_pnl_pct": -5.72
+    },
+    "SOL": {
+      "trades": 2,
+      "wins": 1,
+      "losses": 1,
+      "avg_pnl_pct": 5.2
+    },
+    "XRP": {
+      "trades": 2,
+      "wins": 1,
+      "losses": 1,
+      "avg_pnl_pct": -2.36
+    }
+  },
+  "learning_notes": "Linda, here are three concrete lessons to improve your financial advice:\n\n1.  **Avoid Selling During Strong Upward Trends:** In all three instances, you recommended selling just as prices were experiencing significant upward momentum. The ETH recommendation, in particular, saw a substantial 17.3% gain *after* your sell signal. **Action:** Implement a trailing stop-loss order or a \"hold\" recommendation when assets exhibit clear upward price channels and positive momentum indicators.\n\n2.  **Re-evaluate Sell Triggers Based on Volatility:** XRP's modest 5.4% rise after your sell signal, while still a loss, suggests your sell trigger might be too sensitive for less volatile assets or during periods of minor price fluctuations. **Action:** Adjust sell thresholds based on historical volatility of the specific asset. Consider a higher percentage gain or a longer duration of price stagnation before recommending a sale.\n\n3.  **Incorporate Broader Market Sentiment and News:** The BTC recommendation occurred when the market was clearly bullish, with a substantial 13.6% increase post-sale. This suggests a failure to account for overall market sentiment. **Action:** Integrate analysis of macroeconomic factors, cryptocurrency news, and broader market sentiment indicators into your decision-making process before issuing sell recommendations."
+}

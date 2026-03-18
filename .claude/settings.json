@@ -1,0 +1,95 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -c \":*)",
+      "Bash(python -m backtest.run_backtest --symbols BTC,ETH --days 60 --starting-usdt 100)",
+      "Bash(python -m backtest.run_backtest --symbols BTC,ETH,SOL,XRP --days 90 --starting-usdt 100)",
+      "Bash(python -m backtest.run_backtest --symbols BTC,ETH --days 90 --starting-usdt 100)",
+      "Bash(python -m backtest.run_backtest --symbols BTC,ETH,SOL,XRP --days 90 --starting-usdt 50)",
+      "Bash(python -m backtest.run_backtest --symbols BTC,ETH,SOL,XRP --days 60 --starting-usdt 50)",
+      "Bash(python -u -c \":*)",
+      "Bash(curl -s -X POST http://localhost:5000/scan -H \"Content-Type: application/json\" -d \"{}\")",
+      "Bash(timeout 350 python -c \":*)",
+      "Bash(timeout 360 python -c \":*)",
+      "Bash(timeout 300 python -c \":*)",
+      "Bash(mv test_api.py test_classifier.py test_linda_qa.py test_phase1.py test_phase2.py test_t212.py test_tools.py tests/)",
+      "Bash(mv _fix_agent.py check_provider.py peek_db.py reset_memory.py setup_telegram.py scripts/)",
+      "Bash(mv WORKFLOW.md docs/architecture.md)",
+      "Bash(python -c \"import py_compile; py_compile.compile\\(''services/agent.py'', doraise=True\\); print\\(''OK''\\)\")",
+      "Bash(venv/Scripts/pip show:*)",
+      "Bash(python -c \"import py_compile; py_compile.compile\\(''services/crypto_prices.py'', doraise=True\\); print\\(''OK''\\)\")",
+      "Bash(python -c \"import py_compile; py_compile.compile\\(''services/agent.py'', doraise=True\\); py_compile.compile\\(''config.py'', doraise=True\\); print\\(''OK''\\)\")",
+      "Bash(python -c \"import py_compile; py_compile.compile\\(''services/agent.py'', doraise=True\\); py_compile.compile\\(''app.py'', doraise=True\\); print\\(''OK''\\)\")",
+      "Bash(python -c \"import py_compile; py_compile.compile\\(''app.py'', doraise=True\\); py_compile.compile\\(''services/telegram_handler.py'', doraise=True\\); print\\(''OK''\\)\")",
+      "Bash(ls \"c:\\\\Users\\\\Mrher\\\\code\\\\Linda-Financial-Advisor\\\\.claude\\\\worktrees\\\\agent-a7bdf179\\\\services\"\" 2>/dev/null && echo \"EXISTS\" || echo \"NOT FOUND \")",
+      "Bash(python -c \"from services.agent import handle_text_message; print\\(''OK''\\)\")",
+      "Bash(python -c \"from services.agent import handle_text_message; print\\(''agent OK''\\)\")",
+      "Bash(python -c \"from services.autonomous_scanner import market_scan, morning_briefing; print\\(''scanner OK''\\)\")",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "WebFetch(domain:github.com)",
+      "Read(//c/Users/Mrher/.claude/projects/c--Users-Mrher-code-Linda-Financial-Advisor/memory/**)",
+      "Bash(venv/Scripts/pip install:*)",
+      "WebFetch(domain:hummingbot.org)",
+      "Bash(venv/Scripts/python -c \"from services.agent import handle_text_message, get_fear_greed_index; print\\(''agent OK''\\); from services.prompt_modules import TRADE_ENTRY_MODULE, TRADE_EXIT_MODULE; print\\(''modules OK''\\); from config import INTENT_TO_MODEL, MODEL_HEAVY; print\\(''TRADE_ENTRY →'', INTENT_TO_MODEL[''TRADE_ENTRY'']\\); print\\(''TRADE_EXIT  →'', INTENT_TO_MODEL[''TRADE_EXIT'']\\)\")",
+      "Bash(venv/Scripts/python -c \"from config import INTENT_TO_MODEL; print\\(''TRADE_ENTRY:'', INTENT_TO_MODEL[''TRADE_ENTRY'']\\); print\\(''TRADE_EXIT:'', INTENT_TO_MODEL[''TRADE_EXIT'']\\)\")",
+      "Bash(venv/Scripts/python -c \"from services.debate import run_trade_debate, extract_symbol; print\\(''debate OK''\\); from services.agent import handle_text_message; print\\(''agent OK''\\); from services.prompt_modules import TRADE_ENTRY_MODULE; print\\(''module OK''\\)\")",
+      "Bash(venv/Scripts/python -c \":*)",
+      "Bash(python -c \"from services import crypto_prices; from services import agent; from services import autonomous_scanner; print\\(''''all imports OK''''\\)\")",
+      "WebFetch(domain:docs.google.com)",
+      "Bash(python -c \"from services.dashboard_api import get_overview; print\\(''dashboard_api OK''\\)\")",
+      "Bash(python -c \"from app import app; print\\(''app OK''\\)\")",
+      "Bash(python -c \"from services.autonomous_scanner import _run_auto_rotation, market_scan; print\\(''OK''\\)\")",
+      "Bash(python -c \"from services.autonomous_scanner import market_scan, _parse_decision_candidates; print\\(''OK''\\); print\\(_parse_decision_candidates\\(''BTC | score=7\\\\nDECISION_CANDIDATES: BTC, SOL''\\)\\)\")",
+      "Bash(python -c \"from services.autonomous_scanner import _parse_decision_candidates; print\\(_parse_decision_candidates\\(''DECISION_CANDIDATES: NONE''\\)\\); print\\(_parse_decision_candidates\\(''no candidates line here''\\)\\)\")",
+      "Bash(python -c \"from services.autonomous_scanner import market_scan; print\\(''OK''\\)\")",
+      "Bash(python -c \"from services.debate import _fetch_debate_data; d = _fetch_debate_data\\(''''BTC''''\\); d.encode\\(''''ascii''''\\); print\\(''''ASCII clean OK''''\\)\")",
+      "Bash(python -c \"from services.autonomous_scanner import market_scan; from services.agent import build_agent; print\\(''''OK''''\\)\")",
+      "WebFetch(domain:www.binance.com)",
+      "Bash(python -c \"from services.debate import run_trade_debate, _sanitise; print\\(''debate OK''\\); print\\(_sanitise\\(''test \\\\u2014 em dash \\\\u2192 arrow''\\)\\)\")",
+      "Bash(python -c \"from services.risk_manager import _count_active_positions; print\\(''risk_manager OK''\\)\")",
+      "Bash(python -c \"from services.classifier import classify_intent; print\\(''classifier OK''\\); print\\(classify_intent\\(''ok''\\)\\)\")"
+    ],
+    "additionalDirectories": [
+      "c:\\Users\\Mrher\\code\\Linda-Financial-Advisor\\.claude",
+      "c:\\Users\\Mrher\\.claude\\projects\\c--Users-Mrher-code-Linda-Financial-Advisor\\memory"
+    ]
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "FILE=$(echo \"$CLAUDE_TOOL_INPUT\" | python -c \"import sys,json; d=json.load(sys.stdin); print(d.get('file_path',''))\" 2>/dev/null); [[ \"$FILE\" == *.py ]] && black --quiet \"$FILE\" 2>/dev/null || true",
+            "timeout": 30,
+            "async": true
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash .claude/hooks/protect-files.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo 'LINDA CONTEXT: Flask+LangGraph+OpenRouter. Models: Heavy=Qwen3-235b-thinking, Standard=Gemini-2.5-Flash, Lite=Gemini-2.5-Flash-Lite. Token budgets: lite=2000, standard=3000, heavy=5000. Intents: SIMPLE_PRICE→lite, SIMPLE_BALANCE→standard, TRADE_LOG→standard, PORTFOLIO_ANALYSIS/PRICE_FORECAST→heavy, GENERAL→lite. DB: data/linda_memory.db. Provider: TELEGRAM. Anti-regurgitation: past replies labelled [PAST-DO NOT REPEAT] truncated to 120 chars.'"
+          }
+        ]
+      }
+    ]
+  }
+}

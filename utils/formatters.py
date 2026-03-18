@@ -66,9 +66,17 @@ def truncate_for_whatsapp(text: str, max_chars: int = 1500) -> str:
     return text[: max_chars - 60] + "\n\n_(message trimmed for readability)_"
 
 
-def linda_sign(text: str) -> str:
+def linda_sign(text: str | None) -> str:
     """Ensure every response ends with Linda's signature."""
+    if text is None:
+        return f"\n\n— Linda 📊"
     sig = "— Linda 📊"
-    if text.rstrip().endswith(sig):
-        return text
-    return text.rstrip() + f"\n\n{sig}"
+    text = text.rstrip()
+    # Check if text already ends with signature (with or without trailing whitespace/newlines)
+    if sig in text[-50:]:  # Check last 50 chars for signature presence
+        # Remove any trailing signature and re-add properly
+        # This handles cases where LLM added it but maybe with extra newlines
+        idx = text.rfind(sig)
+        if idx != -1:
+            text = text[:idx].rstrip()
+    return text + f"\n\n{sig}"

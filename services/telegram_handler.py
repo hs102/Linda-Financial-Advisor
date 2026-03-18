@@ -109,6 +109,32 @@ def send_message(chat_id: str | int, text: str) -> bool:
     return True
 
 
+def send_document(chat_id: str | int, content: str, filename: str, caption: str = "") -> bool:
+    """
+    Send a plain-text file to a Telegram chat.
+    content: the text content of the file
+    filename: e.g. 'reasoning_20260317_2303.txt'
+    """
+    import io
+    cid = str(chat_id).replace("telegram:", "")
+    buf = io.BytesIO(content.encode("utf-8"))
+    buf.name = filename
+    try:
+        resp = requests.post(
+            f"{_API}/sendDocument",
+            data={"chat_id": cid, "caption": caption},
+            files={"document": (filename, buf, "text/plain")},
+            timeout=20,
+        )
+        if not resp.ok:
+            log.error("❌ Telegram sendDocument failed: %s", resp.text[:200])
+            return False
+        return True
+    except Exception as exc:
+        log.error("❌ Telegram sendDocument exception: %s", exc)
+        return False
+
+
 def get_file_url(file_id: str) -> Optional[str]:
     """
     Resolve a Telegram file_id to a downloadable HTTPS URL.

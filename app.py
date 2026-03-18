@@ -16,7 +16,7 @@ import logging
 import threading
 from datetime import datetime
 
-from flask import Flask, request, Response
+from flask import Flask, request, Response, render_template, jsonify
 
 from config import (
     FLASK_SECRET_KEY,
@@ -28,13 +28,22 @@ from config import (
     TWILIO_WHATSAPP_NUMBER,
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_ALLOWED_CHAT_ID,
+    SHOW_TOOLS,
+    SHOW_THINKING,
     validate_config,
 )
 from services.memory import init_db
-from services.agent import handle_text_message, handle_image_message, get_intro_message
+from services.agent import handle_text_message, handle_image_message, get_intro_message, get_last_invocation_meta
+import services.memory as _memory_mod
 
 import os
 from logging.handlers import RotatingFileHandler
+
+try:
+    from apscheduler.schedulers.background import BackgroundScheduler
+    HAS_SCHEDULER = True
+except ImportError:
+    HAS_SCHEDULER = False
 
 # ── Logging ────────────────────────────────────────────
 LOGS_DIR = os.path.join(os.path.dirname(__file__), "logs")
@@ -187,7 +196,69 @@ def _process_message(user_id: str, body: str, num_media: int, media_url: str, me
             else:
                 reply_text = "📎 I can only analyse *images* right now. Please send a portfolio screenshot!\n\n— Linda 📊"
         elif body:
-            reply_text = handle_text_message(user_id, body)
+            # ── Scan / briefing keyword shortcuts ─────────────────────────
+            # Yaseen can trigger the autonomous functions directly from chat
+            _body_lc = body.lower()
+
+            _SCAN_KEYWORDS = [
+                "trade scan", "market scan", "scan the market", "conduct a scan",
+                "run a scan", "quick scan", "do a scan", "autonomous scan",
+                "scan now", "check the market", "check market",
+            ]
+            _BRIEFING_KEYWORDS = [
+                "trade briefing", "morning briefing", "daily briefing",
+                "give me a briefing", "run a briefing", "portfolio briefing",
+                "daily report", "run the briefing", "get briefing",
+                "daily scan", "today's briefing",
+            ]
+
+            if any(kw in _body_lc for kw in _SCAN_KEYWORDS):
+                log.info("[SHORTCUT] Market scan triggered by: %s", body[:60])
+                _send_reply(user_id, "⚡ Running a market scan now — checking BTC, ETH, SOL, XRP and trending coins. Give me a moment...")
+                from services.autonomous_scanner import market_scan
+                _result = market_scan(user_id)
+                reply_text = _result.get("linda_response") or "Scan completed — no significant signals detected."
+                if _result.get("stop_loss_actions"):
+                    reply_text = "🚨 *Stop-losses triggered:*\n" + "\n".join(_result["stop_loss_actions"]) + "\n\n" + reply_text
+
+            elif any(kw in _body_lc for kw in _BRIEFING_KEYWORDS):
+                log.info("[SHORTCUT] Morning briefing triggered by: %s", body[:60])
+                _send_reply(user_id, "🌅 Generating your daily briefing — fetching prices, news, and running the checklist...")
+                from services.autonomous_scanner import morning_briefing
+                _result = morning_briefing(user_id)
+                reply_text = _result.get("linda_response") or "Briefing completed."
+
+            else:
+                # ── Send loading message if a thinking model will handle this ──
+                if not body.startswith("__background__"):
+                    from services.classifier import classify_intent as _clf
+                    from config import INTENT_TO_MODEL, THINKING_MODELS, MODEL_TIER_RANK, MODEL_STANDARD
+                    _recent_ctx_preview = ""
+                    try:
+                        _hist_preview = _memory_mod.get_conversation_history(user_id, limit=4)
+                        if _hist_preview:
+                            _recent_ctx_preview = " | ".join(
+                                f"[{m['role'].upper()}]: {m['content'][:120]}" for m in _hist_preview[-2:]
+                            )
+                    except Exception:
+                        pass
+                    _preview_intents = _clf(body, recent_context=_recent_ctx_preview)
+                    _preview_model = max(
+                        [INTENT_TO_MODEL.get(i, MODEL_STANDARD) for i in _preview_intents],
+                        key=lambda m: MODEL_TIER_RANK.get(m, 0),
+                    )
+                    if _preview_model in THINKING_MODELS:
+                        _send_reply(user_id, (
+                            "🧠 *Thinking...*\n"
+                            "Running deep analysis — this may take 15-30 seconds. "
+                            "I'll send my full response shortly!"
+                        ))
+                        log.info("[THINKING] Loading message sent to %s", user_id)
+                reply_text = handle_text_message(user_id, body)
+
+            # ── Extract and save recommendation from Linda's response ──
+            from services.recommendation_parser import extract_and_save_recommendation
+            extract_and_save_recommendation(user_id, reply_text, body)
         else:
             reply_text = "👋 Send me a message or a portfolio screenshot!\n\n— Linda 📊"
 
@@ -199,6 +270,47 @@ def _process_message(user_id: str, body: str, num_media: int, media_url: str, me
         reply_text = "⚠️ I hit an unexpected error. Please try again!\n\n— Linda 📊"
 
     _send_reply(user_id, reply_text)
+
+    # ── ShowTools follow-up (config toggle) ──────────────────────
+    if SHOW_TOOLS:
+        _meta = get_last_invocation_meta(user_id)
+        if _meta:
+            _tools_str = ", ".join(_meta.get("tools_used", [])) or "none"
+            _model_str  = _meta.get("model", "unknown")
+            _send_reply(user_id,
+                f"🔧 *Model:* `{_model_str}`\n"
+                f"🛠️ *Tools called:* {_tools_str}"
+            )
+
+    # ── ShowThinking follow-up (config toggle) ───────────────────
+    if SHOW_THINKING:
+        _meta = get_last_invocation_meta(user_id)
+        if _meta.get("is_thinking_model") or _meta.get("is_claude_thinking"):
+            _logs = _memory_mod.get_thinking_log(user_id, limit=1)
+            if _logs and _logs[0].get("thinking_content"):
+                # Only show if saved within the last 90s — prevents stale DB entries
+                # (e.g. old simulation logs) from showing when current run had no thinking
+                import time as _time_mod
+                _log_ts = _logs[0].get("created_at", "")
+                try:
+                    from datetime import datetime, timezone
+                    _ts = datetime.fromisoformat(_log_ts.replace("Z", "+00:00"))
+                    _age_s = (datetime.now(timezone.utc) - _ts.replace(tzinfo=timezone.utc)
+                              if _ts.tzinfo is None else
+                              datetime.now(timezone.utc) - _ts).total_seconds()
+                    _fresh = _age_s < 90
+                except Exception:
+                    _fresh = True  # can't parse timestamp — show it
+                if _fresh:
+                    _thinking = _logs[0]["thinking_content"]
+                    from datetime import datetime
+                    _fname = f"reasoning_{datetime.now().strftime('%Y%m%d_%H%M')}.txt"
+                    if MESSAGING_PROVIDER == "telegram":
+                        from services.telegram_handler import send_document as _tg_doc
+                        _tg_doc(user_id, _thinking, filename=_fname, caption="🧠 Linda's reasoning for this response")
+        elif _meta:
+            # Had metadata but not a thinking model — stay silent (don't spam)
+            pass
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -319,6 +431,42 @@ def setup_telegram():
 #  Local test endpoint (no messaging provider needed)
 # ═══════════════════════════════════════════════════════════════
 
+@app.route("/scan", methods=["POST"])
+def trigger_scan():
+    """
+    Manually trigger the autonomous market scan for a user.
+    POST /scan  body: {"user_id": "..."}  (optional, defaults to TELEGRAM_ALLOWED_CHAT_ID)
+    """
+    from services.autonomous_scanner import daily_autonomous_scan
+    data    = request.get_json(force=True) or {}
+    user_id = data.get("user_id", TELEGRAM_ALLOWED_CHAT_ID)
+    if not user_id:
+        return {"error": "Provide user_id in body or set TELEGRAM_ALLOWED_CHAT_ID"}, 400
+    threading.Thread(target=daily_autonomous_scan, args=(user_id,), daemon=True).start()
+    return {"status": "✅ Autonomous scan triggered", "user_id": user_id}, 200
+
+
+@app.route("/backtest", methods=["POST"])
+def trigger_backtest():
+    """
+    Run a quick backtest and return results.
+    POST /backtest  body: {"symbols": "BTC,ETH", "days": 90, "starting_usdt": 100}
+    """
+    data          = request.get_json(force=True) or {}
+    symbols_raw   = data.get("symbols", "BTC,ETH,SOL,XRP")
+    symbols       = [s.strip().upper() for s in symbols_raw.split(",") if s.strip()]
+    days          = int(data.get("days", 90))
+    starting_usdt = float(data.get("starting_usdt", 100.0))
+
+    try:
+        from backtest.run_backtest import run_backtest
+        results = run_backtest(symbols=symbols, days=days, starting_usdt=starting_usdt)
+        return {"status": "✅ Backtest complete", "results": results}, 200
+    except Exception as exc:
+        log.error("Backtest failed: %s", exc, exc_info=True)
+        return {"status": "❌ Backtest failed", "error": str(exc)}, 500
+
+
 @app.route("/test", methods=["POST"])
 def test_endpoint():
     data      = request.get_json(force=True)
@@ -337,6 +485,89 @@ def test_endpoint():
 
 
 # ═══════════════════════════════════════════════════════════════
+#  Dashboard routes
+# ═══════════════════════════════════════════════════════════════
+
+_DASH_USER_ID = (f"telegram:{TELEGRAM_ALLOWED_CHAT_ID}"
+                 if TELEGRAM_ALLOWED_CHAT_ID and not TELEGRAM_ALLOWED_CHAT_ID.startswith("telegram:")
+                 else TELEGRAM_ALLOWED_CHAT_ID)
+
+
+@app.route("/dashboard/")
+@app.route("/dashboard")
+def dashboard_home():
+    return render_template("dashboard/index.html")
+
+
+@app.route("/dashboard/api/overview")
+def dashboard_overview():
+    from services.dashboard_api import get_overview
+    return jsonify(get_overview(_DASH_USER_ID))
+
+
+@app.route("/dashboard/api/networth")
+def dashboard_networth():
+    from services.dashboard_api import get_networth_chart
+    days = int(request.args.get("days", 30))
+    return jsonify(get_networth_chart(_DASH_USER_ID, days=days))
+
+
+@app.route("/dashboard/api/trades/active")
+def dashboard_trades_active():
+    from services.dashboard_api import get_active_trades
+    return jsonify(get_active_trades(_DASH_USER_ID))
+
+
+@app.route("/dashboard/api/trades/completed")
+def dashboard_trades_completed():
+    from services.dashboard_api import get_completed_trades
+    limit = int(request.args.get("limit", 100))
+    return jsonify(get_completed_trades(_DASH_USER_ID, limit=limit))
+
+
+@app.route("/dashboard/api/stats")
+def dashboard_stats():
+    from services.dashboard_api import get_stats
+    return jsonify(get_stats(_DASH_USER_ID))
+
+
+@app.route("/dashboard/api/failures")
+def dashboard_failures():
+    from services.dashboard_api import get_failure_breakdown
+    return jsonify(get_failure_breakdown(_DASH_USER_ID))
+
+
+@app.route("/dashboard/api/orders")
+def dashboard_orders():
+    from services.dashboard_api import get_order_log
+    limit = int(request.args.get("limit", 50))
+    return jsonify(get_order_log(_DASH_USER_ID, limit=limit))
+
+
+@app.route("/dashboard/api/learning")
+def dashboard_learning():
+    from services.dashboard_api import get_learning_notes
+    return jsonify(get_learning_notes(_DASH_USER_ID))
+
+@app.route("/dashboard/api/assets")
+def dashboard_assets():
+    from services.dashboard_api import get_assets
+    return jsonify(get_assets(_DASH_USER_ID))
+
+@app.route("/dashboard/api/debate/<symbol>")
+def dashboard_debate_symbol(symbol):
+    from services.dashboard_api import get_debate_for_symbol
+    result = get_debate_for_symbol(_DASH_USER_ID, symbol.upper())
+    return jsonify(result or {})
+
+@app.route("/dashboard/api/debates")
+def dashboard_debates():
+    from services.dashboard_api import get_recent_debates
+    limit = request.args.get("limit", 20, type=int)
+    return jsonify(get_recent_debates(_DASH_USER_ID, limit=limit))
+
+
+# ═══════════════════════════════════════════════════════════════
 #  Entry point
 # ═══════════════════════════════════════════════════════════════
 
@@ -348,6 +579,68 @@ if __name__ == "__main__":
             log.warning("   • %s", issue)
 
     init_db()
+
+    # ── Scheduled jobs (APScheduler) ──────────────────────
+    if HAS_SCHEDULER:
+        from services.performance_tracker import (
+            daily_trade_update_all_users,
+            weekly_check_outcomes_all_users,
+            monthly_generate_learning_all_users,
+        )
+        from services.networth_tracker import take_daily_networth_snapshot_all_users
+        from services.autonomous_scanner import (
+            market_scan_all_users, morning_briefing_all_users, hourly_pre_scan_all_users,
+        )
+        scheduler = BackgroundScheduler()
+
+        # Daily at 07:30 UTC — net worth snapshot (runs BEFORE trade update)
+        scheduler.add_job(
+            take_daily_networth_snapshot_all_users, 'cron',
+            hour=7, minute=30, id='daily_networth_snapshot', replace_existing=True,
+        )
+        # Daily at 08:00 UTC — update all tracked trade prices
+        scheduler.add_job(
+            daily_trade_update_all_users, 'cron',
+            hour=8, minute=0, id='daily_trade_update', replace_existing=True,
+        )
+        # Every 1 hour — FREE rule-based pre-scan (RSI + momentum check).
+        # Triggers Claude Sonnet only when a real signal is found. Zero cost otherwise.
+        scheduler.add_job(
+            hourly_pre_scan_all_users, 'interval',
+            hours=1, id='hourly_pre_scan', replace_existing=True,
+        )
+        # Every 4 hours — full Claude Sonnet scan regardless (safety net).
+        # Catches opportunities the pre-scan thresholds might miss.
+        scheduler.add_job(
+            market_scan_all_users, 'interval',
+            hours=4, id='market_scan_4h', replace_existing=True,
+        )
+        # Daily at 09:00 UTC (12:00 Bahrain) — Gemini Flash morning briefing + Telegram
+        scheduler.add_job(
+            morning_briefing_all_users, 'cron',
+            hour=9, minute=0, id='morning_briefing', replace_existing=True,
+        )
+        # Weekly on Monday at 09:30 UTC — check recommendation outcomes
+        scheduler.add_job(
+            weekly_check_outcomes_all_users, 'cron',
+            day_of_week='mon', hour=9, minute=30,
+            id='weekly_outcomes', replace_existing=True,
+        )
+        # Monthly on the 1st at 10:00 UTC — generate learning notes + send review
+        scheduler.add_job(
+            monthly_generate_learning_all_users, 'cron',
+            day=1, hour=10, minute=0,
+            id='monthly_learning', replace_existing=True,
+        )
+        scheduler.start()
+        log.info(
+            "📅 APScheduler started with 7 jobs: "
+            "networth snapshot, daily trades, "
+            "1h pre-scan (free), 4h Claude scan (safety net), "
+            "morning briefing (09:00 UTC), weekly outcomes, monthly learning"
+        )
+    else:
+        log.warning("⚠️  APScheduler not installed — scheduled jobs disabled. Run: pip install apscheduler")
 
     log.info("🚀 Linda Financial Advisor starting on port %d", FLASK_PORT)
     log.info("   Provider:     %s", MESSAGING_PROVIDER.upper())
