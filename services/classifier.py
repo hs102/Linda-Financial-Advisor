@@ -78,11 +78,21 @@ Categories:
 
 - PORTFOLIO_ANALYSIS
   Asking for full portfolio review, action plan, or overall what to do.
-  Examples: "analyze my portfolio", "what should I do", "full overview", "review everything"
+  Also triggered when Yaseen deposits capital and wants Linda to take action, or when asking for daily briefing/report.
+  Examples: "analyze my portfolio", "what should I do", "full overview", "review everything",
+  "do your thing", "put it to work", "make a move", "deploy my USDT", "take action",
+  "I just deposited X do what you think is best", "invest my capital", "manage it",
+  "give me the briefing", "morning report", "daily update", "what happened today",
+  "send me the daily briefing", "run the briefing", "evening report"
 
 - TRADE_ENTRY
   Asking whether to buy something or when to enter a position.
-  Examples: "should I buy XRP", "good time to get SOL", "is BTC a buy right now"
+  Also triggered when Yaseen explicitly asks Linda to deploy fresh capital or do analysis on whether to buy.
+  Examples: "should I buy XRP", "good time to get SOL", "is BTC a buy right now",
+  "find me something to buy", "look for opportunities", "deploy the USDT",
+  "do your due diligence on ETH", "analyze XRP and tell me if I should buy",
+  "is now a good time to enter BTC", "what's your read on SOL right now",
+  "check if ETH is worth buying", "do a full analysis on BTC"
 
 - TRADE_EXIT
   Asking whether to sell, take profit, or exit a position.
@@ -90,7 +100,9 @@ Categories:
 
 - TRADE_TRACKER
   Asking about the status or performance of an EXISTING tracked trade.
-  Examples: "how is my XRP trade doing", "update on my tracked trades", "trade report"
+  Examples: "how is my XRP trade doing", "update on my tracked trades", "trade report",
+  "what's happening with my trades", "any updates on my positions",
+  "how are my open trades doing", "check my active trades"
 
 - TRADE_LOG
   Telling Linda they JUST MADE a trade and want to LOG or CREATE a new tracked trade.
@@ -127,7 +139,8 @@ Categories:
 
 CLASSIFICATION RULES (read carefully):
 - "I just bought X" or "I purchased X" → TRADE_LOG (not TRADE_ENTRY)
-- "Should I buy X" → TRADE_ENTRY (not TRADE_LOG)
+- "Should I buy X" or "Is X worth buying" or "analyze X and tell me if I should buy" → TRADE_ENTRY (not SIMPLE_PRICE, not TRADE_LOG)
+- "Do your due diligence on X" or "check if X is a good buy" → TRADE_ENTRY (not PORTFOLIO_ANALYSIS)
 - "What will X be worth" → PRICE_FORECAST (not TRADE_ENTRY)
 - "Search for / look up / research X" → WEB_SEARCH (not SIMPLE_NEWS)
 - "How is my X trade" → TRADE_TRACKER (not TRADE_LOG)
@@ -139,6 +152,8 @@ CLASSIFICATION RULES (read carefully):
 - Simple greetings or thanks → GENERAL alone, never combine with other intents
 - Do NOT add SIMPLE_NEWS to every financial question — only if news is explicitly requested
 - Short follow-ups like "ok", "yes", "do it", "go ahead", "option 1/2/3", "proceed", "execute", "deploy usdt" — look at the RECENT CONVERSATION CONTEXT to determine what action they are confirming and return the same intent as the prior conversation
+- "I just deposited X" / "I added funds" / "here's fresh capital" → PORTFOLIO_ANALYSIS,TRADE_ENTRY (Linda should act, not just summarize)
+- "do your thing" / "put it to work" / "make a move" / "deploy" (without prior context) → PORTFOLIO_ANALYSIS,TRADE_ENTRY
 - When genuinely unsure → use GENERAL
 
 {context_section}User message: "{query}"

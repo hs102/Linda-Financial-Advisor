@@ -750,6 +750,84 @@ def weekly_check_outcomes_all_users() -> None:
     log.info("📅 [Scheduled] Weekly outcome check complete for %d users", len(user_ids))
 
 
+def compact_weekly_memory(user_id: str) -> None:
+    """
+    Compress the last 7 days of conversation history into a bullet-point summary
+    and save it to pinned_facts as 'weekly_memory_summary'.
+
+    Runs once per week (Sunday 06:00 UTC). Uses MODEL_BACKGROUND (Gemini Flash Lite).
+    Summary is injected automatically into Tier 1 of smart_context() on next call.
+    Cost: ~$0.0001 per run (one cheap LLM call).
+    """
+    from services.memory import _connect, get_conversation_history, set_pinned_fact
+    from datetime import datetime, timezone, timedelta
+    from config import MODEL_BACKGROUND, OPENROUTER_API_KEY, OPENROUTER_BASE_URL
+
+    conn = _connect()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+
+    # Fetch conversations from the last 7 days
+    rows = conn.execute(
+        """SELECT role, content, created_at FROM conversations
+           WHERE user_id = ? AND created_at >= ?
+           ORDER BY created_at ASC""",
+        (user_id, cutoff),
+    ).fetchall()
+    conn.close()
+
+    if not rows or len(rows) < 4:
+        log.info("[COMPACT] Not enough conversation history for %s — skipping", user_id)
+        return
+
+    # Build conversation text (truncate each message to keep tokens low)
+    convo_text = "\n".join(
+        f"{'Yaseen' if r['role'] == 'user' else 'Linda'}: {r['content'][:200]}"
+        for r in rows
+    )
+    if len(convo_text) > 8000:
+        convo_text = convo_text[:8000] + "\n[truncated]"
+
+    prompt = (
+        "The following is a week of trading conversations between Yaseen and his AI advisor Linda.\n"
+        "Summarize the key points in 5 bullet points max. Each bullet ≤ 20 words.\n"
+        "Focus on: coins discussed, buy/sell decisions made, portfolio concerns, goals mentioned.\n"
+        "Be concise and factual. No filler.\n\n"
+        f"CONVERSATION:\n{convo_text}\n\nSUMMARY:"
+    )
+
+    try:
+        import requests as _req
+        resp = _req.post(
+            f"{OPENROUTER_BASE_URL}/chat/completions",
+            headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}", "Content-Type": "application/json"},
+            json={
+                "model": MODEL_BACKGROUND,
+                "messages": [{"role": "user", "content": prompt}],
+                "max_tokens": 250,
+                "temperature": 0.3,
+            },
+            timeout=30,
+        )
+        resp.raise_for_status()
+        summary = resp.json()["choices"][0]["message"]["content"].strip()
+        set_pinned_fact(user_id, "weekly_memory_summary", summary)
+        log.info("[COMPACT] Weekly memory compacted for %s (%d chars)", user_id, len(summary))
+    except Exception as exc:
+        log.error("[COMPACT] Failed to compact memory for %s: %s", user_id, exc)
+
+
+def compact_weekly_memory_all_users() -> None:
+    """Scheduled weekly (Sunday 06:00 UTC): compact conversation memory for all users."""
+    log.info("📅 [Scheduled] Running weekly memory compaction...")
+    user_ids = get_all_active_user_ids()
+    for uid in user_ids:
+        try:
+            compact_weekly_memory(uid)
+        except Exception as exc:
+            log.error("Weekly memory compaction failed for %s: %s", uid, exc)
+    log.info("📅 [Scheduled] Weekly memory compaction complete for %d users", len(user_ids))
+
+
 def monthly_generate_learning_all_users() -> None:
     """Scheduled monthly: generate learning notes for all active users."""
     log.info("📅 [Scheduled] Running monthly learning note generation...")

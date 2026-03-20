@@ -206,6 +206,30 @@
       <div class="h-56"><canvas id="networthChart"></canvas></div>
     </div>
 
+    <!-- Equity Curve -->
+    <div class="card p-5" x-data="{ eqRange: 90 }">
+      <div class="flex items-center justify-between mb-4">
+        <h2 class="section-title mb-0">Equity Curve <span class="text-xs text-gray-500 font-normal ml-2">with drawdown</span></h2>
+        <div class="flex gap-1">
+          <template x-for="r in [30,90,180,0]">
+            <button @click="eqRange = r; loadEquityCurve(r)"
+              :class="eqRange === r ? 'bg-purple-500/20 text-purple-400 border-purple-500/30' : 'bg-gray-700 text-gray-400 border-gray-600 hover:bg-gray-600'"
+              class="px-3 py-1 rounded-lg text-xs font-medium border transition-colors"
+              x-text="r === 0 ? 'ALL' : r + 'D'"></button>
+          </template>
+        </div>
+      </div>
+      <div class="h-56"><canvas id="equityChart"></canvas></div>
+    </div>
+
+    <!-- P&L Attribution -->
+    <div class="card p-5">
+      <div class="flex items-center justify-between mb-4">
+        <h2 class="section-title mb-0">P&amp;L Attribution <span class="text-xs text-gray-500 font-normal ml-2">by coin (completed trades)</span></h2>
+      </div>
+      <div class="h-56"><canvas id="pnlChart"></canvas></div>
+    </div>
+
     <!-- Live Assets -->
     <div class="card">
       <div class="px-5 pt-5 pb-3 flex items-center justify-between">
@@ -521,6 +545,8 @@
   <script>
     let networthChartInstance = null
     let failureChartInstance  = null
+    let equityChartInstance   = null
+    let pnlChartInstance      = null
 
     function dashboard() {
       return {
@@ -572,6 +598,8 @@
             this.lastUpdated     = new Date().toLocaleTimeString()
             await this.loadChart(30)
             this.renderFailureChart()
+            await this.loadEquityCurve(90)
+            await this.renderPnlChart()
           } catch (e) {
             console.error('Dashboard refresh failed:', e)
           } finally {
@@ -651,6 +679,140 @@
 
         failureColor(cat) {
           return {WIN:'#34d399',STOP_HIT:'#9ca3af',RSI_WRONG:'#f87171',MACD_WRONG:'#fb923c',ENTRY_TIMING:'#fbbf24',NEWS_EVENT:'#c084fc',MARKET_CRASH:'#f97316',MANUAL_EXIT:'#60a5fa'}[cat]||'#6b7280'
+        },
+
+        async loadEquityCurve(days) {
+          try {
+            const res = await fetch(`/dashboard/api/equity?days=${days}&user_id=${encodeURIComponent(this.userId)}`)
+            if (!res.ok) return
+            const data = await res.json()
+            if (!data || data.length === 0) return
+            const labels = data.map(d => d.date)
+            const values = data.map(d => d.total_usd)
+            const drawdowns = data.map(d => d.drawdown_pct)
+            const ctx = document.getElementById('equityChart')
+            if (!ctx) return
+            if (equityChartInstance) { equityChartInstance.destroy(); equityChartInstance = null }
+            // Build segment colors: green at peak (drawdown ~0), red during drawdown
+            const pointColors = drawdowns.map(d => d < 1.0 ? '#34d399' : '#f87171')
+            const gradCanvas = ctx.getContext('2d')
+            const grad = gradCanvas.createLinearGradient(0, 0, 0, ctx.clientHeight || 220)
+            grad.addColorStop(0, 'rgba(52,211,153,0.25)')
+            grad.addColorStop(1, 'rgba(52,211,153,0.01)')
+            equityChartInstance = new Chart(ctx, {
+              type: 'line',
+              data: {
+                labels,
+                datasets: [
+                  {
+                    label: 'Portfolio Value',
+                    data: values,
+                    borderColor: '#34d399',
+                    borderWidth: 2,
+                    backgroundColor: grad,
+                    pointRadius: 0,
+                    pointHoverRadius: 4,
+                    tension: 0.35,
+                    fill: true,
+                    segment: {
+                      borderColor: ctx2 => {
+                        const idx = ctx2.p1DataIndex
+                        return drawdowns[idx] > 1.0 ? '#f87171' : '#34d399'
+                      },
+                      backgroundColor: ctx2 => {
+                        const idx = ctx2.p1DataIndex
+                        return drawdowns[idx] > 1.0 ? 'rgba(248,113,113,0.12)' : 'rgba(52,211,153,0.12)'
+                      }
+                    }
+                  },
+                  {
+                    label: 'Drawdown %',
+                    data: drawdowns,
+                    borderColor: 'rgba(248,113,113,0.6)',
+                    borderWidth: 1,
+                    borderDash: [4,4],
+                    backgroundColor: 'transparent',
+                    pointRadius: 0,
+                    tension: 0.35,
+                    fill: false,
+                    yAxisID: 'yDrawdown'
+                  }
+                ]
+              },
+              options: {
+                responsive: true, maintainAspectRatio: false,
+                interaction: { mode: 'index', intersect: false },
+                plugins: {
+                  legend: { display: false },
+                  tooltip: {
+                    callbacks: {
+                      label: c => c.datasetIndex === 0
+                        ? ' $' + c.parsed.y.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2})
+                        : ' Drawdown: ' + c.parsed.y.toFixed(1) + '%'
+                    },
+                    backgroundColor:'#1f2937', borderColor:'#374151', borderWidth:1, titleColor:'#9ca3af', bodyColor:'#f9fafb'
+                  }
+                },
+                scales: {
+                  x: { ticks:{color:'#6b7280',maxTicksLimit:8,font:{size:11}}, grid:{display:false}, border:{display:false} },
+                  y: { ticks:{color:'#6b7280',font:{size:11},callback:v=>'$'+v.toLocaleString()}, grid:{color:'rgba(75,85,99,0.3)'}, border:{display:false} },
+                  yDrawdown: { position:'right', ticks:{color:'#6b7280',font:{size:10},callback:v=>v.toFixed(0)+'%'}, grid:{display:false}, border:{display:false}, min:0 }
+                }
+              }
+            })
+          } catch(e) { console.warn('Equity curve error:', e) }
+        },
+
+        async renderPnlChart() {
+          try {
+            const res = await fetch(`/dashboard/api/pnl-attribution?user_id=${encodeURIComponent(this.userId)}`)
+            if (!res.ok) return
+            const data = await res.json()
+            if (!data || data.length === 0) return
+            // Sort by total_pnl descending
+            data.sort((a,b) => b.total_pnl - a.total_pnl)
+            const labels = data.map(d => d.symbol)
+            const values = data.map(d => d.total_pnl)
+            const bgColors = values.map(v => v >= 0 ? 'rgba(52,211,153,0.75)' : 'rgba(248,113,113,0.75)')
+            const borderColors = values.map(v => v >= 0 ? '#34d399' : '#f87171')
+            const ctx = document.getElementById('pnlChart')
+            if (!ctx) return
+            if (pnlChartInstance) { pnlChartInstance.destroy(); pnlChartInstance = null }
+            pnlChartInstance = new Chart(ctx, {
+              type: 'bar',
+              data: {
+                labels,
+                datasets: [{
+                  label: 'P&L (USD)',
+                  data: values,
+                  backgroundColor: bgColors,
+                  borderColor: borderColors,
+                  borderWidth: 1,
+                  borderRadius: 4
+                }]
+              },
+              options: {
+                indexAxis: 'y',
+                responsive: true, maintainAspectRatio: false,
+                plugins: {
+                  legend: { display: false },
+                  tooltip: {
+                    callbacks: {
+                      label: c => {
+                        const d = data[c.dataIndex]
+                        return ` $${c.parsed.x.toFixed(2)} | ${d.trade_count} trades | ${d.win_rate}% win rate`
+                      }
+                    },
+                    backgroundColor:'#1f2937', borderColor:'#374151', borderWidth:1, titleColor:'#9ca3af', bodyColor:'#f9fafb'
+                  }
+                },
+                scales: {
+                  x: { ticks:{color:'#6b7280',font:{size:11},callback:v=>'$'+v.toFixed(0)}, grid:{color:'rgba(75,85,99,0.3)'}, border:{display:false} },
+                  y: { ticks:{color:'#e5e7eb',font:{size:12,weight:'500'}}, grid:{display:false}, border:{display:false} }
+                }
+              }
+            })
+          } catch(e) { console.warn('P&L chart error:', e) }
         },
 
         fmt(val) {

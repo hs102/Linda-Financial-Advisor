@@ -65,7 +65,7 @@ _process_message()
                  (Autonomous scans use force_intents=[] → no module)
                     │
                     ▼
-         LangGraph ReAct Agent (30 tools)
+         LangGraph ReAct Agent (36 tools)
            Reason → Act → Observe → Repeat until answer ready
                     │
                     ▼
@@ -96,17 +96,18 @@ Every 4 hours → market_scan()      (safety net — runs even if no signal)
     • For each holding: check P&L vs entry price
     • If down >= 5% → execute_sell immediately + Telegram alert
 
-  Phase 2: Claude Sonnet 4.6 full analysis
+  Phase 2: MODEL_SCAN (moonshotai/kimi-k2.5 by default, configurable via .env)
     • Prompt injected with:
-        - Portfolio total
-        - Fear & Greed index (alternative.me)
-        - Adaptive buy amount ($10–$30 based on accuracy)
+        - Portfolio total, Fear & Greed index, adaptive buy amount
         - Last 5 trades from order_log
-        - 9-step pre-entry checklist
+        - Full pre-entry checklist (regime, rug risk, RSI, MACD, debate, ATR)
+        - Pre-computed debate verdict (Bull vs Bear) for candidates
+        - Binance Web3 trending tokens (BSC, pre-fetched in Python)
     • force_intents=[] — no module, prompt is self-contained
     • Linda calls tools: get_binance_portfolio → get_trending_crypto
-      → get_crypto_history(30d) per coin → news → halal check
-    • If setup passes all criteria → execute_buy or execute_sell
+      → get_multiple_crypto_history (batch) → check_rotation_opportunities
+      → check_rug_risk (non-major coins) → debate_trade → get_asset_volatility
+      → execute_buy/execute_sell if criteria pass
     • Trade executed → Telegram notification
     • Nothing to do → logs silently (no Telegram message)
 
@@ -143,7 +144,7 @@ Example flow:
 User: "Should I buy ETH right now?"
     │
     ▼ classifier
-Intent: TRADE_ENTRY  →  MODEL_HEAVY (Qwen3 thinking)
+Intent: TRADE_ENTRY  →  MODEL_HEAVY (xiaomi/mimo-v2-pro, thinking)
                      →  TRADE_ENTRY_MODULE injected:
                            "Step 1: get_crypto_history(ETH, 30)
                             Step 2: check RSI, volume, trend
@@ -160,12 +161,15 @@ Three tiers + one background tier:
 
 | Tier | Config Key | Model | Used For |
 |------|-----------|-------|---------|
-| Heavy | `MODEL_HEAVY` | qwen/qwen3-235b-a22b-thinking-2507 | Portfolio analysis, forecasts, trade decisions |
-| Standard | `MODEL_STANDARD` | google/gemini-2.5-flash | Balance queries, trade logging, scan briefings |
-| Lite | `MODEL_LITE` | google/gemini-2.5-flash-lite | Simple price checks, general questions, classifier |
-| Background | `MODEL_BACKGROUND` | google/gemini-2.5-flash-lite | Batch jobs (outcome checks, learning notes) |
-| Trade scan | hardcoded | claude-sonnet-4-6 (via Anthropic) | Autonomous trade scan Phase 2 |
-| Vision | `MODEL_VISION` | meta-llama/llama-4-scout | Screenshot portfolio extraction |
+| Heavy | `MODEL_HEAVY` | `xiaomi/mimo-v2-pro` (configurable via `MODEL_HEAVY_PROVIDER` in .env) | Portfolio analysis, forecasts, TRADE_ENTRY, TRADE_EXIT |
+| Scan | `MODEL_SCAN` | `moonshotai/kimi-k2.5` (configurable via `MODEL_SCAN` in .env) | Autonomous scan Phase 2b execution only |
+| Standard | `MODEL_STANDARD` | `google/gemini-2.5-flash` | Balance queries, trade logging, morning briefing |
+| Lite | `MODEL_LITE` | `google/gemini-2.5-flash-lite` | Simple price checks, general questions, classifier |
+| Background | `MODEL_BACKGROUND` | `google/gemini-2.5-flash-lite` | Batch jobs (outcome checks, learning notes) |
+| Vision | `MODEL_VISION` | `google/gemini-2.5-flash` | Screenshot portfolio extraction |
+
+**Switching heavy model:** Set `MODEL_HEAVY_PROVIDER` in `.env` to one of:
+`mimo_pro` (default) · `sonnet` (Claude Sonnet 4.6) · `haiku` (Claude Haiku 4.5) · `kimi` (Kimi K2.5) · `mimo` (MiMo-V2-Omni) · `qwen` (Qwen3-235B)
 
 ---
 
@@ -258,14 +262,18 @@ Saves to order_log (symbol, side, price, qty, reasoning, is_simulation)
 |------|------|
 | `app.py` | Flask webhook, APScheduler setup, message routing, post-response hooks |
 | `config.py` | All model routing, token budgets, feature flags (SIMULATION_MODE, SHOW_TOOLS, etc.) |
-| `services/agent.py` | LangGraph agent, all 30 tools, SYSTEM_PROMPT, build_agent() |
+| `services/agent.py` | LangGraph agent, all 36 tools, SYSTEM_PROMPT, build_agent() |
 | `services/classifier.py` | Intent classification (cheap LLM call before main agent) |
 | `services/autonomous_scanner.py` | Scheduled scans: hourly_pre_scan, market_scan, morning_briefing |
 | `services/memory.py` | SQLite DB, smart_context(), conversation + recommendation storage |
 | `services/prompt_modules.py` | Per-intent prompt injections (TRADE_ENTRY_MODULE, etc.) |
 | `services/binance.py` | Binance API (portfolio read + order execution) |
+| `services/binance_signals.py` | Binance Web3 APIs: rug risk check + trending token discovery |
+| `services/debate.py` | Bull/Bear debate module — parallel analysts + facilitator verdict |
 | `services/sim_portfolio.py` | Fake portfolio with real prices (simulation mode) |
 | `services/risk_manager.py` | Hard risk controls checked before every trade |
 | `services/performance_tracker.py` | Weekly outcome checks + monthly learning note generation |
+| `services/recommendation_parser.py` | Extracts BUY/SELL/HOLD verdicts from responses → saves to DB |
+| `services/networth_tracker.py` | Daily net worth snapshots (Binance + T212) |
 | `services/crypto_prices.py` | CoinGecko (prices, history with RSI/volume/MA, trending) |
 | `services/groq_vision.py` | Vision LLM for screenshot portfolio extraction |

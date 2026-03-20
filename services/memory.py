@@ -258,6 +258,20 @@ def init_db() -> None:
 
         CREATE INDEX IF NOT EXISTS idx_order_log_user   ON order_log(user_id);
         CREATE INDEX IF NOT EXISTS idx_order_log_symbol ON order_log(user_id, symbol);
+
+        -- ── Halal verdict cache ──────────────────────────────
+        -- Caches verified halal/haram/questionable verdicts for crypto and stock symbols.
+        -- Avoids re-running LLM lookups for known coins; seed data loaded at startup.
+        CREATE TABLE IF NOT EXISTS halal_cache (
+            symbol      TEXT    NOT NULL,
+            asset_type  TEXT    NOT NULL DEFAULT 'crypto',
+            status      TEXT    NOT NULL,   -- 'halal' | 'haram' | 'questionable'
+            reason      TEXT,
+            source      TEXT    DEFAULT 'static',   -- 'static' | 'llm' | 'manual'
+            verified_at TEXT    NOT NULL,
+            PRIMARY KEY (symbol, asset_type)
+        );
+        CREATE INDEX IF NOT EXISTS idx_halal_cache ON halal_cache(symbol);
         """
     )
     conn.commit()
@@ -268,10 +282,107 @@ def init_db() -> None:
         log.info("Migration: added failure_category column to tracked_trades")
     except Exception:
         pass  # Column already exists — normal after first run
+    # ── Schema migrations (continued) ────────────────────────
+    try:
+        conn.execute("ALTER TABLE tracked_trades ADD COLUMN oco_order_list_id INTEGER")
+        conn.commit()
+        log.info("Migration: added oco_order_list_id column to tracked_trades")
+    except Exception:
+        pass  # Already exists
+    # ── Seed halal cache with known verdicts ─────────────────
+    _seed_halal_cache(conn)
     # One-time backfill of FTS index from existing conversations
     _fts_backfill(conn)
     conn.close()
     log.info("Database initialised at %s", DB_PATH)
+
+
+def _seed_halal_cache(conn: sqlite3.Connection) -> None:
+    """
+    Seed halal_cache with known verdicts for common crypto/stocks.
+    Uses INSERT OR IGNORE so existing overrides (source='manual'/'llm') are preserved.
+    """
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    halal_crypto = [
+        ("BTC",  "halal",        "Bitcoin — established PoW network, widely accepted as Halal by Islamic scholars"),
+        ("ETH",  "halal",        "Ethereum — smart contract platform, considered Halal by most scholars"),
+        ("BNB",  "halal",        "Binance Coin — exchange utility token, generally considered Halal"),
+        ("SOL",  "halal",        "Solana — fast L1 blockchain, generally considered Halal"),
+        ("XRP",  "halal",        "Ripple — cross-border payment network, considered Halal"),
+        ("ADA",  "halal",        "Cardano — PoS blockchain, considered Halal"),
+        ("AVAX", "halal",        "Avalanche — L1 blockchain, considered Halal"),
+        ("LINK", "halal",        "Chainlink — oracle network, considered Halal"),
+        ("MATIC","halal",        "Polygon — L2 scaling, considered Halal"),
+        ("DOT",  "halal",        "Polkadot — multi-chain protocol, considered Halal"),
+        ("NEAR", "halal",        "NEAR Protocol — L1 blockchain, considered Halal"),
+        ("ARB",  "halal",        "Arbitrum — L2 scaling solution, considered Halal"),
+        ("OP",   "halal",        "Optimism — L2 scaling solution, considered Halal"),
+        ("ATOM", "halal",        "Cosmos — interoperability protocol, considered Halal"),
+        ("LTC",  "halal",        "Litecoin — PoW network, considered Halal"),
+        ("FIL",  "halal",        "Filecoin — decentralised storage, considered Halal"),
+        ("RENDER","halal",       "Render Network — decentralised GPU rendering, considered Halal"),
+        ("INJ",  "halal",        "Injective — DeFi L1 (derivatives exposure — screen for riba)"),
+        ("FET",  "halal",        "Fetch.AI — AI agent network, considered Halal"),
+        ("DOGE", "questionable", "Dogecoin — meme coin with no intrinsic utility; scholars divided on speculative assets"),
+        ("SHIB", "questionable", "Shiba Inu — meme coin, highly speculative; questionable under AAOIFI principles"),
+        ("PEPE", "questionable", "PEPE — purely speculative meme coin; questionable under Islamic finance principles"),
+    ]
+    try:
+        conn.executemany(
+            "INSERT OR IGNORE INTO halal_cache(symbol, asset_type, status, reason, source, verified_at) VALUES (?,?,?,?,'static',?)",
+            [(sym, "crypto", status, reason, now) for sym, status, reason in halal_crypto],
+        )
+        conn.commit()
+    except Exception as exc:
+        log.debug("_seed_halal_cache failed (non-fatal): %s", exc)
+
+
+def get_halal_cache(symbol: str, asset_type: str = "crypto") -> dict | None:
+    """
+    Return cached halal verdict for a symbol, or None if not cached.
+    Only returns entries verified within the last 30 days.
+    """
+    from datetime import timedelta
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S")
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT status, reason, source, verified_at FROM halal_cache "
+            "WHERE symbol = ? AND asset_type = ? AND verified_at >= ?",
+            (symbol.upper(), asset_type.lower(), cutoff),
+        ).fetchone()
+        if row:
+            return {"halal_status": row["status"], "reason": row["reason"],
+                    "source": row["source"], "verified_at": row["verified_at"]}
+        return None
+    except Exception as exc:
+        log.debug("get_halal_cache failed (non-fatal): %s", exc)
+        return None
+    finally:
+        conn.close()
+
+
+def save_halal_cache(symbol: str, status: str, reason: str,
+                     asset_type: str = "crypto", source: str = "llm") -> None:
+    """
+    Save or update a halal verdict in the cache.
+    source should be 'static', 'llm', or 'manual'.
+    """
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    conn = _connect()
+    try:
+        conn.execute(
+            "INSERT INTO halal_cache(symbol, asset_type, status, reason, source, verified_at) "
+            "VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(symbol, asset_type) DO UPDATE SET "
+            "status=excluded.status, reason=excluded.reason, source=excluded.source, verified_at=excluded.verified_at",
+            (symbol.upper(), asset_type.lower(), status, reason, source, now),
+        )
+        conn.commit()
+    except Exception as exc:
+        log.warning("save_halal_cache failed (non-fatal): %s", exc)
+    finally:
+        conn.close()
 
 
 def _fts_backfill(conn: sqlite3.Connection) -> None:
@@ -439,13 +550,112 @@ def get_user_setting(user_id: str, key: str, default: str = "off") -> str:
 
 _KNOWN_TICKERS = re.compile(r'\b([A-Z]{2,5})\b')
 
-def smart_context(user_id: str, query: str = "") -> str:
+_HEAVY_INTENTS = {"TRADE_ENTRY", "PORTFOLIO_ANALYSIS", "TRADE_EXIT", "PRICE_FORECAST"}
+
+
+def get_trade_context_block(user_id: str) -> str:
+    """
+    Pull structured trading state from DB and format as a compact ~150-token string.
+    Injected into Tier 0 of smart_context() only for heavy intents.
+    Zero LLM cost — pure SQL + string formatting.
+    """
+    conn = _connect()
+    lines: list[str] = []
+
+    # 1. Active positions P&L
+    try:
+        rows = conn.execute(
+            """SELECT symbol, entry_price, current_price, unrealized_pnl,
+                      unrealized_pnl_pct, quantity_usd
+               FROM tracked_trades
+               WHERE user_id = ? AND status = 'active'
+               ORDER BY unrealized_pnl_pct DESC""",
+            (user_id,),
+        ).fetchall()
+        if rows:
+            parts = []
+            for r in rows:
+                pct = r["unrealized_pnl_pct"] or 0.0
+                pnl = r["unrealized_pnl"] or 0.0
+                sign = "+" if pct >= 0 else ""
+                parts.append(f"{r['symbol']} {sign}{pct:.1f}% (${pnl:+.0f})")
+            lines.append("Active trades: " + " | ".join(parts))
+        else:
+            lines.append("Active trades: none")
+    except Exception:
+        lines.append("Active trades: unavailable")
+
+    # 2. Net worth trend
+    try:
+        rows = conn.execute(
+            """SELECT total_usd, recorded_at FROM networth_daily
+               WHERE user_id = ? ORDER BY recorded_at DESC LIMIT 7""",
+            (user_id,),
+        ).fetchall()
+        if rows:
+            today_usd = rows[0]["total_usd"]
+            wow_usd = rows[-1]["total_usd"] if len(rows) >= 7 else None
+            dod_usd = rows[1]["total_usd"] if len(rows) >= 2 else None
+            # ATH
+            ath_row = conn.execute(
+                "SELECT MAX(total_usd) as ath FROM networth_daily WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            ath = ath_row["ath"] if ath_row else today_usd
+            drawdown = ((ath - today_usd) / ath * 100) if ath and ath > 0 else 0.0
+
+            nw_parts = [f"Portfolio: ${today_usd:,.0f}"]
+            if dod_usd:
+                dod_chg = today_usd - dod_usd
+                nw_parts.append(f"DoD: ${dod_chg:+,.0f}")
+            if wow_usd:
+                wow_chg = today_usd - wow_usd
+                wow_pct = (wow_chg / wow_usd * 100) if wow_usd else 0
+                nw_parts.append(f"WoW: ${wow_chg:+,.0f} ({wow_pct:+.1f}%)")
+            nw_parts.append(f"ATH: ${ath:,.0f} | Drawdown: {drawdown:.1f}%")
+            lines.append(" | ".join(nw_parts))
+    except Exception:
+        pass
+
+    # 3. Recent trade stats (last 10 completed)
+    try:
+        rows = conn.execute(
+            """SELECT symbol, final_pnl, unrealized_pnl_pct
+               FROM tracked_trades
+               WHERE user_id = ? AND status = 'completed'
+               ORDER BY closed_at DESC LIMIT 10""",
+            (user_id,),
+        ).fetchall()
+        if rows:
+            wins = [r for r in rows if (r["final_pnl"] or 0) > 0]
+            losses = [r for r in rows if (r["final_pnl"] or 0) <= 0]
+            net = sum(r["final_pnl"] or 0 for r in rows)
+            best = max(rows, key=lambda r: r["final_pnl"] or 0)
+            worst = min(rows, key=lambda r: r["final_pnl"] or 0)
+            lines.append(
+                f"Last {len(rows)} trades: {len(wins)}W/{len(losses)}L | "
+                f"Net: ${net:+.0f} | "
+                f"Best: {best['symbol']} ${best['final_pnl']:+.0f} | "
+                f"Worst: {worst['symbol']} ${worst['final_pnl']:+.0f}"
+            )
+    except Exception:
+        pass
+
+    conn.close()
+    if not lines:
+        return ""
+    return "📊 *Trading Snapshot:*\n" + "\n".join(f"  • {l}" for l in lines)
+
+
+def smart_context(user_id: str, query: str = "", intents: list | None = None) -> str:
     """
     Build a token-efficient memory context block for injection into
-    the system prompt.  Budget: ~2500 chars ≈ 625 tokens.
+    the system prompt.  Budget: ~2500 chars ≈ 625 tokens (775 for heavy intents).
 
+    Tier 0 — Self-assessment + trading snapshot (heavy intents only, ~400 chars):
+              accuracy %, lessons, active P&L, net worth trend, recent trade stats.
     Tier 1 — Pinned facts   (always, ~300 chars):
-              last portfolio value/symbols/date, risk profile, etc.
+              last portfolio value/symbols/date, risk profile, weekly summary.
     Tier 2 — Recent turns   (always, last 6 msgs, ~800 chars):
               conversational continuity.
     Tier 3 — BM25 relevant  (dynamic, ~800 chars):
@@ -455,7 +665,7 @@ def smart_context(user_id: str, query: str = "") -> str:
     """
     sections: list[str] = []
 
-    # ── Tier 0: Linda's self-assessment ──────────────────────
+    # ── Tier 0: Linda's self-assessment + trading snapshot ────
     try:
         from services.performance_tracker import get_linda_self_assessment
         assessment = get_linda_self_assessment(user_id)
@@ -463,6 +673,15 @@ def smart_context(user_id: str, query: str = "") -> str:
             sections.append(assessment)
     except Exception:
         pass
+
+    # Trading snapshot — only for heavy intents (saves tokens for lite/standard)
+    if intents and any(i in _HEAVY_INTENTS for i in intents):
+        try:
+            trade_block = get_trade_context_block(user_id)
+            if trade_block:
+                sections.append(trade_block)
+        except Exception:
+            pass
 
     # ── Tier 1: Pinned facts ─────────────────────────────────
     facts = get_pinned_facts(user_id)
@@ -694,6 +913,7 @@ def format_past_recommendations(user_id: str) -> str:
 def create_tracked_trade(
     user_id: str, symbol: str, asset_type: str, quantity: float,
     entry_price: float, target_weeks: int, notes: str = "",
+    oco_order_list_id: int = None,
 ) -> dict[str, Any]:
     """Create a new tracked trade and return its details."""
     from datetime import timedelta
@@ -708,12 +928,13 @@ def create_tracked_trade(
         INSERT INTO tracked_trades
             (user_id, symbol, asset_type, action, quantity, entry_price, entry_value,
              target_weeks, withdraw_date, status, notes, created_at,
-             peak_price, lowest_price, last_price, last_value)
-        VALUES (?, ?, ?, 'BUY', ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)
+             peak_price, lowest_price, last_price, last_value, oco_order_list_id)
+        VALUES (?, ?, ?, 'BUY', ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?)
     """, (
         user_id, symbol.upper(), asset_type.lower(), quantity,
         entry_price, entry_value, target_weeks, withdraw_date,
         notes, _now(), entry_price, entry_price, entry_price, entry_value,
+        oco_order_list_id,
     ))
     trade_id = cur.lastrowid
     conn.commit()

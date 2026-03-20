@@ -109,6 +109,25 @@ def send_message(chat_id: str | int, text: str) -> bool:
     return True
 
 
+def send_photo(chat_id: str | int, image_bytes, caption: str = "") -> bool:
+    """Send a PNG image to a Telegram chat. image_bytes can be BytesIO or bytes."""
+    cid = str(chat_id).replace("telegram:", "")
+    try:
+        resp = requests.post(
+            f"{_API}/sendPhoto",
+            data={"chat_id": cid, "caption": caption},
+            files={"photo": ("table.png", image_bytes, "image/png")},
+            timeout=30,
+        )
+        if not resp.ok:
+            log.error("Telegram sendPhoto failed: %s", resp.text[:200])
+            return False
+        return True
+    except Exception as exc:
+        log.error("send_photo failed: %s", exc)
+        return False
+
+
 def send_document(chat_id: str | int, content: str, filename: str, caption: str = "") -> bool:
     """
     Send a plain-text file to a Telegram chat.

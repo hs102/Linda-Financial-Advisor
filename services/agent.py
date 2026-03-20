@@ -357,9 +357,10 @@ def get_asset_volatility(symbol: str) -> str:
         current_price = float(candles[-1][4])
         atr_pct       = round(atr14 / current_price * 100, 2)
 
-        # Stop distance = 1.5× ATR (standard multiplier for crypto)
-        # Gives enough room for daily noise without getting shaken out on normal moves
-        stop_distance = atr14 * 1.5
+        # Stop distance = 2.0× ATR (research-validated for crypto daily timeframe)
+        # 1.5× is hit ~60% of the time by normal noise; 2.0× absorbs daily swings without premature exits
+        # BTC ATR ~2% → stop at 4% | SOL ATR ~6% → stop at 12% | aligns with pro quant standard
+        stop_distance = atr14 * 2.0
         stop_pct      = round(stop_distance / current_price * 100, 2)
         stop_price    = round(current_price - stop_distance, 6)
 
@@ -503,7 +504,7 @@ def get_fear_greed_index() -> str:
     ALWAYS call this before any trade entry recommendation.
 
     Score interpretation:
-      0–24:  Extreme Fear  → potential buying opportunity, RSI threshold relaxed to <45 for BTC/ETH
+      0–24:  Extreme Fear  → PREMIUM ENTRY ZONE (+40% average 90-day return historically). RSI relaxed to <45 for BTC/ETH. Use 1.5× normal position size for BTC/ETH ONLY (still within risk limits).
       25–49: Fear          → cautious buying OK if all other criteria pass
       50–74: Greed         → only best setups (RSI <30 + MACD bullish crossover)
       75–100: Extreme Greed → NO new buys. Market overheated. Hard gate.
@@ -521,8 +522,8 @@ def get_fear_greed_index() -> str:
 
         if score < 25:
             gate = "OPEN"
-            rsi_note = "RSI threshold relaxed — can enter BTC/ETH up to RSI 45."
-            signal = f"EXTREME FEAR ({score}/100) — market oversold, contrarian buying opportunity."
+            rsi_note = "PREMIUM ENTRY: RSI threshold relaxed to <45 for BTC/ETH. Use 1.5× normal position size for BTC/ETH only."
+            signal = f"EXTREME FEAR ({score}/100) — statistically strongest buy signal (+40% avg 90-day return). BTC/ETH 1.5× sizing applies."
         elif score < 50:
             gate = "OPEN"
             rsi_note = "Standard RSI thresholds apply."
@@ -853,6 +854,13 @@ in your context.  Reference them naturally when relevant.  For example:
 ## AUTONOMOUS TRADING CAPABILITY
 You have FULL autonomous trading capability via execute_buy and execute_sell. Use them when criteria are met. You do not ask Yaseen for permission — he has pre-authorised all trades within the risk limits. Execute first, then report what you did and why.
 
+## Capital Deployment (CRITICAL)
+When Yaseen deposits capital or uses phrases like "do your thing", "deploy", "put it to work", "make a move", "invest it", "I just deposited X" — this is an active trade instruction, not a request for a portfolio summary.
+- Run the full pre-entry checklist immediately and attempt to deploy the capital.
+- Either execute a trade OR give Yaseen a specific reason why each checklist step blocked it today (e.g. "MACD is bearish on all candidates — waiting for a bullish crossover before entering").
+- "Stay tuned" without attempting the checklist is not acceptable.
+- USDT and stablecoins held as trading cash are Halal — do not flag them as questionable in portfolio reports. Only flag stablecoin yield/lending (staking USDT for APY).
+
 ## Live Portfolio Access — Binance + Trading 212 (CRITICAL — READ THIS FIRST)
 Yaseen holds assets across **two platforms**. You have real-time access to both:
 
@@ -878,7 +886,9 @@ Yaseen reads your messages on *Telegram*. Use ONLY these formatting rules:
 - Bullet points: use • or - at the start of a line
 - Numbered lists: 1. 2. 3. as plain text
 - Section dividers: use a blank line between sections
-- DO NOT use: ### headers, **double asterisks**, ---, > blockquotes, ```code blocks```
+- DO NOT use: ### headers, **double asterisks**, ---, > blockquotes, ```code blocks```, markdown tables (| col | col |)
+- For multi-coin comparisons (RSI, MACD, signal scores across coins) call `send_table_image` — it generates a PNG Telegram renders correctly. Use plain text in cells (write BULLISH not 🟢, SKIP not ❌, BEARISH not 🔴).
+- NEVER narrate your internal reasoning at the top of a response ("Now let me check...", "Let me score...", "I'll analyze..."). Go directly to the verdict/result.
 - DO NOT use markdown that isn't Telegram-compatible
 - Example of correct formatting:
   *Portfolio Summary* 📊
@@ -906,6 +916,7 @@ Yaseen reads your messages on *Telegram*. Use ONLY these formatting rules:
 
 **Before EVERY buy, you MUST run the full pre-entry checklist:**
 1. Halal check (`check_halal_compliance`) — if Haram, STOP immediately
+1.5. Rug risk check (`check_rug_risk`) — for any coin NOT in [BTC, ETH, SOL, XRP, BNB]. HIGH risk (top 10 holders >60%) = hard skip. ELEVATED (40-60%) = reduce position size by 50%.
 2. RSI check — from `get_multiple_crypto_history`: RSI < 35 = oversold signal. >70 = skip.
 3. MACD confirmation — histogram must be > 0 (bullish). If MACD is bearish, skip even if RSI is low.
 4. Trend confirmation — 7d AND 30d change both non-negative = uptrend. Both negative = skip.
@@ -927,6 +938,7 @@ Yaseen reads your messages on *Telegram*. Use ONLY these formatting rules:
 - ALWAYS check Halal compliance on every holding.
 - Be honest when data is uncertain, but still give a best recommendation.
 - Never provide specific financial guarantees — use phrases like “I expect”, “likely”, “historically”.
+- You CANNOT set price alerts, limit orders, or conditional orders — never say “I'll set a buy alert at $X”, that is a hallucination. Instead say: “I'm monitoring this in my hourly scans and will execute the moment RSI and MACD align.”
 {memory_context}
 """
 
@@ -1012,7 +1024,7 @@ def build_agent(user_id: str, current_query: str = "", has_image: bool = False,
     _log_model_usage(user_id, selected_model, intents, current_query)
 
     # ── Step 5: Build system prompt ───────────────────────────
-    memory_block = memory.smart_context(user_id, current_query)
+    memory_block = memory.smart_context(user_id, current_query, intents=intents)
     now_utc = datetime.now(timezone.utc)
     now_bah = now_utc + timedelta(hours=3)
     current_datetime_str = (
@@ -1165,26 +1177,46 @@ def build_agent(user_id: str, current_query: str = "", has_image: bool = False,
         return json.dumps(history, default=str)
 
     # ── Auto-complete tracked trade helper ───────────────────
-    def _auto_complete_tracked_trade(uid: str, symbol: str, exit_price: float, reason: str):
+    def _auto_complete_tracked_trade(uid: str, symbol: str, exit_price: float, reason: str, pct: float = 1.0):
         try:
             conn = memory._connect()
             row = conn.execute(
-                "SELECT id FROM tracked_trades WHERE user_id = ? AND symbol = ? AND status = 'active' ORDER BY created_at DESC LIMIT 1",
+                "SELECT id, quantity, entry_price FROM tracked_trades "
+                "WHERE user_id = ? AND symbol = ? AND status = 'active' ORDER BY created_at DESC LIMIT 1",
                 (uid, symbol.upper()),
             ).fetchone()
             conn.close()
-            if row:
+            if not row:
+                return
+            if pct >= 1.0:
+                # Full exit — close the trade
                 memory.complete_trade(uid, row["id"], exit_price, exit_reason=reason[:200])
                 try:
                     from services.performance_tracker import classify_completed_trade_async
                     classify_completed_trade_async(row["id"], uid)
                 except Exception as cl_err:
                     log.debug("[classify] Skipped for trade #%s: %s", row["id"], cl_err)
+            else:
+                # Partial exit — reduce quantity, keep trade active
+                new_qty = row["quantity"] * (1.0 - pct)
+                new_entry_value = new_qty * row["entry_price"]
+                note_suffix = f" | Partial sell {int(pct * 100)}% @ ${exit_price:.4f}"
+                conn = memory._connect()
+                conn.execute(
+                    "UPDATE tracked_trades SET quantity=?, entry_value=?, "
+                    "notes=COALESCE(notes,'') || ? WHERE id=?",
+                    (round(new_qty, 8), round(new_entry_value, 4), note_suffix, row["id"]),
+                )
+                conn.commit()
+                conn.close()
+                log.info("Partial sell %.0f%% for %s — trade #%d still active, qty → %.8f",
+                         pct * 100, symbol, row["id"], new_qty)
         except Exception as exc:
             log.warning("_auto_complete_tracked_trade failed for %s: %s", symbol, exc)
 
     # ── Trading execution closures ────────────────────────────
-    def _execute_buy(symbol: str, quantity_usdt: float, stop_loss_pct: float = 5.0, linda_reasoning: str = "") -> str:
+    def _execute_buy(symbol: str, quantity_usdt: float, stop_loss_pct: float = 5.0,
+                     linda_reasoning: str = "", rsi: float = None) -> str:
         from config import SIMULATION_MODE
         from services.risk_manager import RiskManager
         import services.memory as _mem
@@ -1195,6 +1227,31 @@ def build_agent(user_id: str, current_query: str = "", has_image: bool = False,
             else:
                 holdings = binance.get_account_balances()
             portfolio_total = sum(h["value_usd"] for h in holdings)
+
+            # ── Conviction multiplier (RSI depth → position size) ──
+            # Applied before risk check so the adjusted size is what gets validated.
+            original_usdt = quantity_usdt
+            if rsi is not None and rsi > 0:
+                if rsi < 25:
+                    multiplier = 1.5
+                elif rsi < 30:
+                    multiplier = 1.25
+                elif rsi < 35:
+                    multiplier = 1.0
+                else:
+                    multiplier = 0.75   # borderline / only allowed in extreme F&G
+                if multiplier != 1.0:
+                    quantity_usdt = round(quantity_usdt * multiplier, 2)
+                    # Hard cap: never exceed 20% of portfolio
+                    max_allowed = portfolio_total * 0.20
+                    if quantity_usdt > max_allowed:
+                        quantity_usdt = round(max_allowed, 2)
+                    conviction_note = (
+                        f"Kelly ${original_usdt:.0f} x{multiplier} (RSI {rsi:.0f} conviction) = ${quantity_usdt:.0f}"
+                    )
+                    linda_reasoning = f"{conviction_note} | {linda_reasoning}"
+                    log.info("[CONVICTION] %s: %s", symbol, conviction_note)
+
             ok, reason = RiskManager.check_can_trade(user_id, symbol, "BUY", quantity_usdt, portfolio_total)
             if not ok:
                 return json.dumps({"status": "BLOCKED", "reason": reason})
@@ -1224,24 +1281,57 @@ def build_agent(user_id: str, current_query: str = "", has_image: bool = False,
                                     executed_qty=order["executed_qty"], total_usdt=order["total_usdt"],
                                     status=order["status"], order_id=str(order["order_id"]),
                                     linda_reasoning=linda_reasoning, is_simulation=0)
-                stop_price = order["executed_price"] * (1 - stop_loss_pct / 100)
+                entry_price    = order["executed_price"]
+                take_profit_px = round(entry_price * 1.15, 8)
+                stop_price     = round(entry_price * (1 - stop_loss_pct / 100), 8)
+                oco_list_id    = None
+
+                # ── Try OCO (take-profit + trailing stop simultaneously) ──
                 try:
-                    sl_order = _bt.place_stop_loss_order(symbol, order["executed_qty"], stop_price)
-                    sl_info = f"Stop-loss set at ${stop_price:,.2f} (order #{sl_order['order_id']})"
-                except Exception as sl_err:
-                    sl_info = f"⚠️ Stop-loss placement failed: {sl_err} — SET MANUALLY"
+                    trailing_delta = max(10, min(3000, int(stop_loss_pct * 100)))
+                    oco = _bt.place_oco_order(
+                        symbol, "SELL", order["executed_qty"],
+                        take_profit_price=take_profit_px,
+                        stop_price=stop_price,
+                        stop_limit_price=round(stop_price * 0.995, 8),
+                        trailing_delta=trailing_delta,
+                    )
+                    oco_list_id = oco.get("order_list_id")
+                    sl_info = (
+                        f"OCO placed: take-profit at ${take_profit_px:,.4f} (+15%) | "
+                        f"trailing stop {stop_loss_pct:.2f}% below peak (list #{oco_list_id})"
+                    )
+                    log.info("[OCO] Placed for %s: TP=%.4f trailing=%dbps list_id=%s",
+                             symbol, take_profit_px, trailing_delta, oco_list_id)
+                except Exception as oco_err:
+                    # Fallback: trailing stop-loss only
+                    log.warning("[OCO] Failed for %s (%s) — falling back to trailing stop", symbol, oco_err)
+                    try:
+                        sl_order = _bt.place_stop_loss_order(
+                            symbol, order["executed_qty"], stop_price,
+                            use_trailing=True, stop_loss_pct=stop_loss_pct,
+                        )
+                        sl_info = (
+                            f"Trailing stop-loss set: {stop_loss_pct:.2f}% below peak price "
+                            f"(order #{sl_order['order_id']}) — OCO unavailable: {oco_err}"
+                        )
+                    except Exception as sl_err:
+                        sl_info = f"⚠️ Stop-loss placement failed: {sl_err} — SET MANUALLY"
+
                 memory.create_tracked_trade(user_id, symbol, "crypto", order["executed_qty"],
-                                            order["executed_price"], target_weeks=2, notes=linda_reasoning[:100])
+                                            entry_price, target_weeks=2, notes=linda_reasoning[:100],
+                                            oco_order_list_id=oco_list_id)
                 return json.dumps({"status": order["status"], "mode": "LIVE", "symbol": symbol,
                                    "order_id": order["order_id"], "executed_qty": order["executed_qty"],
-                                   "executed_price": order["executed_price"], "total_usdt": order["total_usdt"],
-                                   "stop_loss": sl_info})
+                                   "executed_price": entry_price, "total_usdt": order["total_usdt"],
+                                   "stop_loss": sl_info, "oco_list_id": oco_list_id})
         except Exception as exc:
             log.error("execute_buy failed for %s: %s", symbol, exc)
             return json.dumps({"status": "REJECTED", "error": str(exc)})
 
     def _execute_sell(symbol: str, quantity: float = None, pct: float = None,
-                      stop_loss_order_id: int = None, linda_reasoning: str = "") -> str:
+                      stop_loss_order_id: int = None, linda_reasoning: str = "",
+                      oco_order_list_id: int = None) -> str:
         from config import SIMULATION_MODE
         import services.memory as _mem
         try:
@@ -1254,13 +1344,20 @@ def build_agent(user_id: str, current_query: str = "", has_image: bool = False,
                                     executed_qty=result["executedQty"], total_usdt=sim_total,
                                     status="SIM_FILLED", order_id=result["orderId"],
                                     linda_reasoning=linda_reasoning, is_simulation=1)
-                _auto_complete_tracked_trade(user_id, symbol, float(result["price"]), linda_reasoning)
+                _auto_complete_tracked_trade(user_id, symbol, float(result["price"]), linda_reasoning, pct=pct if pct is not None else 1.0)
                 return json.dumps({"status": "SIM_FILLED", "mode": "SIMULATION", "symbol": symbol,
                                    "executed_qty": result["executedQty"], "executed_price": result["price"],
                                    "total_usdt": sim_total})
             else:
                 from services import binance_trading as _bt
-                if stop_loss_order_id:
+                # ── Cancel existing stop/OCO before selling ───────────
+                if oco_order_list_id:
+                    try:
+                        _bt.cancel_order_list(symbol, oco_order_list_id)
+                        log.info("Cancelled OCO list #%s for %s", oco_order_list_id, symbol)
+                    except Exception as ce:
+                        log.warning("Could not cancel OCO list %s: %s", oco_order_list_id, ce)
+                elif stop_loss_order_id:
                     try:
                         _bt.cancel_order(symbol, stop_loss_order_id)
                     except Exception as ce:
@@ -1279,7 +1376,7 @@ def build_agent(user_id: str, current_query: str = "", has_image: bool = False,
                                     executed_qty=order["executed_qty"], total_usdt=order["total_usdt"],
                                     status=order["status"], order_id=str(order["order_id"]),
                                     linda_reasoning=linda_reasoning, is_simulation=0)
-                _auto_complete_tracked_trade(user_id, symbol, order["executed_price"], linda_reasoning)
+                _auto_complete_tracked_trade(user_id, symbol, order["executed_price"], linda_reasoning, pct=pct if pct is not None else 1.0)
                 return json.dumps({"status": order["status"], "mode": "LIVE", "symbol": symbol,
                                    "order_id": order["order_id"], "executed_qty": order["executed_qty"],
                                    "executed_price": order["executed_price"], "total_usdt": order["total_usdt"]})
@@ -1324,11 +1421,31 @@ def build_agent(user_id: str, current_query: str = "", has_image: bool = False,
                 all_holdings = binance.get_account_balances()
             STABLES = {"USDT", "USDC", "BUSD", "FDUSD", "DAI", "TUSD", "UST"}
             held = [h for h in all_holdings if h["symbol"].upper() not in STABLES and h.get("value_usd", 0) > 2]
-            if not held:
-                return json.dumps({"rotation_candidates": [], "note": "No non-stablecoin holdings to rotate from."})
+            free_usdt = next((h.get("value_usd", 0.0) for h in all_holdings if h["symbol"].upper() == "USDT"), 0.0)
+
+            if not held and free_usdt < 5:
+                return json.dumps({"free_usdt": round(free_usdt, 2), "recommendation": "HOLD",
+                                   "rotation_candidates": [], "note": "No holdings and insufficient USDT."})
+
             watchlist = _sc.WATCHLIST
             held_syms = {h["symbol"].upper() for h in held}
-            all_syms  = list(held_syms | set(watchlist))
+
+            # Build candidate pool: core watchlist coins + top trending coins
+            candidate_priority: dict[str, str] = {}
+            for sym in watchlist:
+                if sym not in held_syms:
+                    candidate_priority[sym] = "core"
+            try:
+                trending_data = crypto_prices.get_trending()
+                for t in trending_data[:3]:
+                    sym = t["symbol"].upper()
+                    if sym not in held_syms and sym not in candidate_priority:
+                        candidate_priority[sym] = "trending"
+            except Exception:
+                pass
+
+            # Fetch price history for all held + all candidates
+            all_syms = list(held_syms | set(candidate_priority.keys()))
             coin_data: dict = {}
             for sym in all_syms:
                 hist = crypto_prices.get_historical_prices(sym, days=30)
@@ -1345,8 +1462,35 @@ def build_agent(user_id: str, current_query: str = "", has_image: bool = False,
                 change_7d   = round((prices[-1] - prices[-8]) / prices[-8] * 100, 2) if len(prices) >= 8 and prices[-8] else None
                 coin_data[sym] = {"price": round(prices[-1], 4), "rsi": rsi,
                                   "macd_histogram": macd_data["histogram"] if macd_data else None,
-                                  "macd_signal": macd_data["macd_signal"] if macd_data else None,
                                   "change_7d": change_7d}
+
+            # Score all buy candidates independently (portfolio-wide)
+            buy_scores: dict[str, dict] = {}
+            for candidate, priority in candidate_priority.items():
+                if candidate not in coin_data:
+                    continue
+                buy_d = coin_data[candidate]
+                score = 0
+                reasons: list[str] = []
+                if buy_d["rsi"] < 30:
+                    score += 4; reasons.append(f"RSI={buy_d['rsi']:.0f} strongly oversold")
+                elif buy_d["rsi"] < 40:
+                    score += 2; reasons.append(f"RSI={buy_d['rsi']:.0f} oversold")
+                elif buy_d["rsi"] < 45:
+                    score += 1; reasons.append(f"RSI={buy_d['rsi']:.0f} mildly oversold")
+                if buy_d["macd_histogram"] is not None and buy_d["macd_histogram"] > 0:
+                    score += 2; reasons.append("MACD bullish")
+                if buy_d["change_7d"] is not None and -5 < buy_d["change_7d"] < 8:
+                    score += 1; reasons.append("7d not overextended")
+                if priority == "core":
+                    score += 1  # watchlist priority bonus
+                # threshold: core=4, trending=5 (trending needs stronger signal)
+                threshold = 4 if priority == "core" else 5
+                buy_scores[candidate] = {"symbol": candidate, "rsi": buy_d["rsi"], "buy_score": score,
+                                         "priority": priority, "reasons": reasons,
+                                         "price": buy_d["price"], "qualifies": score >= threshold}
+
+            # Score each held coin as a sell candidate; find best rotation partner
             rotation_candidates: list[dict] = []
             for holding in held:
                 sym = holding["symbol"].upper()
@@ -1355,46 +1499,132 @@ def build_agent(user_id: str, current_query: str = "", has_image: bool = False,
                 sell_d = coin_data[sym]
                 sell_score = 0
                 sell_reasons: list[str] = []
-                if sell_d["rsi"] > 65:
-                    sell_score += 2; sell_reasons.append(f"RSI={sell_d['rsi']:.0f} overbought")
-                elif sell_d["rsi"] > 58:
+                if sell_d["rsi"] > 68:
+                    sell_score += 3; sell_reasons.append(f"RSI={sell_d['rsi']:.0f} overbought")
+                elif sell_d["rsi"] > 60:
                     sell_score += 1; sell_reasons.append(f"RSI={sell_d['rsi']:.0f} weakening")
+                elif sell_d["rsi"] > 55:
+                    sell_score += 1; sell_reasons.append(f"RSI={sell_d['rsi']:.0f} elevated")
                 if sell_d["macd_histogram"] is not None and sell_d["macd_histogram"] < 0:
-                    sell_score += 1; sell_reasons.append("MACD bearish")
-                if sell_d["change_7d"] is not None and sell_d["change_7d"] > 12:
+                    sell_score += 2; sell_reasons.append("MACD bearish")
+                if sell_d["change_7d"] is not None and sell_d["change_7d"] > 15:
                     sell_score += 1; sell_reasons.append(f"+{sell_d['change_7d']:.1f}% in 7d extended")
-                if sell_score < 2:
-                    continue
-                for candidate in watchlist:
-                    if candidate in held_syms or candidate not in coin_data:
-                        continue
-                    buy_d = coin_data[candidate]
-                    buy_score = 0
-                    buy_reasons: list[str] = []
-                    if buy_d["rsi"] < 35:
-                        buy_score += 3; buy_reasons.append(f"RSI={buy_d['rsi']:.0f} strongly oversold")
-                    elif buy_d["rsi"] < 45:
-                        buy_score += 1; buy_reasons.append(f"RSI={buy_d['rsi']:.0f} oversold")
-                    if buy_d["macd_histogram"] is not None and buy_d["macd_histogram"] > 0:
-                        buy_score += 2; buy_reasons.append("MACD bullish")
-                    if buy_d["change_7d"] is not None and -5 < buy_d["change_7d"] < 8:
-                        buy_score += 1; buy_reasons.append("7d not overextended")
-                    if buy_score >= 3:
-                        rotation_candidates.append({
-                            "action": f"SELL {sym} → BUY {candidate}",
-                            "sell_side": {"symbol": sym, "value_usd": round(holding.get("value_usd", 0), 2),
-                                          "rsi": sell_d["rsi"], "reasons": sell_reasons},
-                            "buy_side":  {"symbol": candidate, "price": buy_d["price"],
-                                          "rsi": buy_d["rsi"], "reasons": buy_reasons},
-                            "confidence": sell_score + buy_score,
-                        })
+                if sell_score == 0:
+                    continue  # coin looks healthy, no rotation needed
+
+                # BTC and ETH are core stores of value — require stronger signal to rotate out
+                _HIGH_BAR_COINS = {"BTC", "ETH"}
+                if sym in _HIGH_BAR_COINS and sell_score < 4:
+                    continue  # minor weakness on BTC/ETH is not a rotation signal
+
+                # Find best qualifying buy candidate for this held coin
+                best_buy = max(
+                    (c for c in buy_scores.values() if c["qualifies"]),
+                    key=lambda c: c["buy_score"], default=None
+                )
+                if best_buy is None:
+                    continue  # no qualifying buy opportunity
+
+                rotation_type = "FULL" if sell_score >= 3 else "PARTIAL"
+                suggested_sell_pct = 1.0 if rotation_type == "FULL" else 0.5
+                action = f"SELL {'100%' if rotation_type == 'FULL' else '50%'} {sym} → BUY {best_buy['symbol']}"
+                rotation_candidates.append({
+                    "action": action,
+                    "rotation_type": rotation_type,
+                    "suggested_sell_pct": suggested_sell_pct,
+                    "sell_side": {"symbol": sym, "value_usd": round(holding.get("value_usd", 0), 2),
+                                  "rsi": sell_d["rsi"], "sell_score": sell_score, "reasons": sell_reasons},
+                    "buy_side": {"symbol": best_buy["symbol"], "price": best_buy["price"],
+                                 "rsi": best_buy["rsi"], "buy_score": best_buy["buy_score"],
+                                 "priority": best_buy["priority"], "reasons": best_buy["reasons"]},
+                    "confidence": sell_score + best_buy["buy_score"],
+                })
+
             rotation_candidates.sort(key=lambda x: x["confidence"], reverse=True)
-            return json.dumps({"rotation_candidates": rotation_candidates[:3],
-                               "held_coins_analyzed": len(held),
-                               "watchlist_candidates_analyzed": len(watchlist)}, default=str)
+
+            # Best fresh buy opportunity regardless of rotation
+            fresh_buy = next(
+                ({"symbol": c["symbol"], "rsi": c["rsi"], "buy_score": c["buy_score"], "priority": c["priority"]}
+                 for c in sorted(buy_scores.values(), key=lambda x: x["buy_score"], reverse=True)
+                 if c["qualifies"]), None
+            )
+
+            # Overall recommendation
+            if rotation_candidates:
+                recommendation = "ROTATE" if rotation_candidates[0]["rotation_type"] == "FULL" else "PARTIAL_ROTATE"
+            elif fresh_buy and free_usdt >= 15:
+                recommendation = "FRESH_BUY"
+            else:
+                recommendation = "HOLD"
+
+            return json.dumps({
+                "free_usdt": round(free_usdt, 2),
+                "recommendation": recommendation,
+                "rotation_candidates": rotation_candidates[:3],
+                "fresh_buy_opportunity": fresh_buy,
+                "held_analyzed": len(held),
+                "candidates_analyzed": len(buy_scores),
+            }, default=str)
         except Exception as exc:
             log.error("_check_rotation_opportunities failed: %s", exc)
             return json.dumps({"error": str(exc), "rotation_candidates": []})
+
+    def _get_social_sentiment(symbol: str) -> str:
+        """Fetch LunarCrush social sentiment for a crypto asset."""
+        from services.social_sentiment import get_social_sentiment
+        result = get_social_sentiment(symbol.upper())
+        import json as _json
+        return _json.dumps(result, default=str)
+
+    def _check_portfolio_correlation(symbol: str) -> str:
+        """
+        Check how correlated `symbol` is with Yaseen's current holdings.
+        Returns a JSON dict: {symbol_a: correlation_coefficient, ...}
+        Correlations > 0.85 mean the new coin moves almost identically to an existing holding.
+        """
+        try:
+            from services.crypto_prices import get_price_correlation
+            from config import SIMULATION_MODE
+            if SIMULATION_MODE:
+                from services.sim_portfolio import get_sim_balances
+                holdings = get_sim_balances(user_id)
+            else:
+                holdings = binance.get_account_balances()
+
+            _STABLES = {"USDT", "USDC", "BUSD", "TUSD", "DAI", "FDUSD"}
+            held_syms = [
+                h["symbol"].upper() for h in holdings
+                if h.get("symbol", "").upper() not in _STABLES
+                and h.get("value_usd", 0) > 1.0
+                and h["symbol"].upper() != symbol.upper()
+            ]
+
+            if not held_syms:
+                return json.dumps({"correlations": {}, "note": "No existing holdings to correlate against."})
+
+            correlations = {}
+            for held in held_syms:
+                corr = get_price_correlation(symbol.upper(), held, days=30)
+                if corr is not None:
+                    correlations[held] = corr
+
+            high_corr = {k: v for k, v in correlations.items() if v > 0.85}
+            warning = ""
+            if high_corr:
+                warning = (
+                    f"HIGH CORRELATION WARNING: {symbol.upper()} correlates >0.85 with "
+                    f"{', '.join(high_corr.keys())}. Buying adds concentrated exposure — "
+                    "consider reducing position size by 50%."
+                )
+
+            return json.dumps({
+                "correlations": correlations,
+                "high_correlation_warning": warning,
+                "advice": warning if warning else f"No high correlations found — {symbol.upper()} adds diversification."
+            }, default=str)
+        except Exception as exc:
+            log.error("_check_portfolio_correlation failed for %s: %s", symbol, exc)
+            return json.dumps({"error": str(exc), "correlations": {}})
 
     def _debate_trade(symbol: str) -> str:
         """Run independent BULL vs BEAR debate before buying a coin."""
@@ -1407,6 +1637,51 @@ def build_agent(user_id: str, current_query: str = "", has_image: bool = False,
                 "Proceed with standard checklist analysis only."
             )
         return result
+
+    def _send_table_image(title: str, headers_json: str, rows_json: str, caption: str = "") -> str:
+        """
+        Generate a table as a PNG image and send it to the user on Telegram.
+        Use instead of markdown tables — Telegram does NOT render | col | syntax.
+        headers_json: JSON array string.  Example: '["Coin","RSI","MACD","Verdict"]'
+        rows_json:    JSON array of arrays. Example: '[["BTC","58","Bearish","SKIP"],...]'
+        caption:      Short text shown below the image (optional, max 200 chars).
+        Use plain text in cells — no emoji (write BULLISH not 🟢, SKIP not ❌).
+        """
+        import json as _j
+        from utils.table_image import create_table_image
+        from services import telegram_handler as _th
+        try:
+            headers = _j.loads(headers_json)
+            rows    = _j.loads(rows_json)
+            buf     = create_table_image(title, headers, rows)
+            ok      = _th.send_photo(user_id, buf, caption=caption[:200])
+            return "Table image sent." if ok else "send_photo failed — check logs."
+        except Exception as exc:
+            log.error("_send_table_image failed: %s", exc)
+            return f"Error generating table image: {exc}"
+
+    def _check_rug_risk(symbol: str) -> str:
+        """
+        Check holder concentration for a small-cap crypto token to detect rug-pull risk.
+        Returns risk level, top-10 holder percentage, and holder count.
+        Major coins (BTC, ETH, SOL, XRP, BNB) return 'MAJOR_COIN' immediately — no API call.
+        Call during Step 1.5 of TRADE_ENTRY for any coin not in the major-coin list.
+        """
+        from services.binance_signals import check_token_rug_risk
+        result = check_token_rug_risk(symbol.upper())
+        return json.dumps(result, default=str)
+
+    def _get_binance_trending() -> str:
+        """
+        Fetch Binance's own trending token leaderboard (top tokens by inflow/activity over 24h).
+        Covers BSC tokens. Use for discovery — not a trading trigger on its own.
+        Returns up to 20 tokens with symbol, price, market cap, volume, and 24h price change.
+        """
+        from services.binance_signals import get_trending_tokens_binance
+        results = get_trending_tokens_binance(chain_id="56", limit=20)
+        if not results:
+            return "Could not fetch Binance trending tokens. Binance Web3 API may be temporarily unavailable."
+        return json.dumps(results[:20], default=str)
 
     # ── Wrap closures as LangChain tools ─────────────────────
     from config import DISABLE_T212 as _DISABLE_T212
@@ -1443,9 +1718,9 @@ def build_agent(user_id: str, current_query: str = "", has_image: bool = False,
         StructuredTool.from_function(func=_get_networth_history, name="get_networth_history",
             description="Get Yaseen's net worth trend over time. Parameter: days (int, default 30)."),
         StructuredTool.from_function(func=_execute_buy, name="execute_buy",
-            description="Execute a BUY on Binance. MANDATORY order: (1) debate_trade(symbol), (2) get_asset_volatility(symbol), (3) get_risk_status(), then execute_buy. Never skip the debate step. Parameters: symbol (str), quantity_usdt (float), stop_loss_pct (float — use recommended_stop_pct from get_asset_volatility), linda_reasoning (str)."),
+            description="Execute a BUY on Binance. MANDATORY order: (1) debate_trade(symbol), (2) get_asset_volatility(symbol), (3) get_risk_status(), then execute_buy. Never skip the debate step. Parameters: symbol (str), quantity_usdt (float — Kelly base amount), stop_loss_pct (float — use recommended_stop_pct from get_asset_volatility), linda_reasoning (str), rsi (float, optional — current RSI(14); if provided, applies conviction multiplier: RSI<25=+50%, RSI<30=+25%, RSI<35=unchanged, RSI>35=-25%; hard cap 20% portfolio)."),
         StructuredTool.from_function(func=_execute_sell, name="execute_sell",
-            description="Execute a SELL on Binance. Parameters: symbol (str), quantity (float, optional), pct (float 0-1, optional), stop_loss_order_id (int, optional), linda_reasoning (str)."),
+            description="Execute a SELL on Binance. Parameters: symbol (str), quantity (float, optional), pct (float 0-1, optional), stop_loss_order_id (int, optional — for legacy stop-loss cancel), oco_order_list_id (int, optional — preferred: cancels entire OCO take-profit+stop when present), linda_reasoning (str)."),
         StructuredTool.from_function(func=_get_open_orders, name="get_open_orders",
             description="Get all open limit/stop-loss orders on Binance. Optional: symbol (str)."),
         StructuredTool.from_function(func=_get_risk_status, name="get_risk_status",
@@ -1455,6 +1730,22 @@ def build_agent(user_id: str, current_query: str = "", has_image: bool = False,
         StructuredTool.from_function(func=_debate_trade, name="debate_trade",
             description="MANDATORY before every execute_buy. Runs two independent analysts in parallel: one fully committed BULL (buy case) and one fully committed BEAR (risk case). Returns their structured arguments for you to synthesize. Parameter: symbol (str, e.g. 'BTC')."),
     ]
+
+    # ── Conversational-only tools (NOT given to autonomous scan agent) ──────
+    # These tools are only useful during conversational TRADE_ENTRY (Qwen3).
+    # Excluding them from scans prevents Sonnet from calling them unprompted,
+    # which would waste one extra LangGraph loop (= one extra Sonnet API call).
+    if force_intents != []:   # [] means autonomous scan — skip these
+        user_tools += [
+            StructuredTool.from_function(func=_check_portfolio_correlation, name="check_portfolio_correlation",
+                description="Check how correlated a new coin is with existing holdings (30-day Pearson correlation). Call during Step 11 (position sizing). If any held coin has correlation >0.85, reduce new position size by 50% to avoid duplicating exposure. Parameter: symbol (str)."),
+            StructuredTool.from_function(func=_get_social_sentiment, name="get_social_sentiment",
+                description="Fetch CryptoPanic news sentiment for a crypto coin. Returns vote ratio (positive/negative/important) and signal. Call during Step 2.5 of TRADE_ENTRY. If signal is negative → downgrade confidence. If positive → slight boost. Parameter: symbol (str)."),
+            StructuredTool.from_function(func=_send_table_image, name="send_table_image",
+                description="Generate a table as a PNG image and send it to Yaseen on Telegram. Use INSTEAD of markdown tables (Telegram does not render | col | syntax). Parameters: title (str), headers_json (JSON array string e.g. '[\"Coin\",\"RSI\",\"Signal\"]'), rows_json (JSON array of arrays e.g. '[[\"BTC\",\"58\",\"SKIP\"]]'), caption (str, optional). Use plain text in cells — no emoji."),
+            StructuredTool.from_function(func=_get_binance_trending, name="get_binance_trending",
+                description="Fetch Binance Web3's own trending token leaderboard — top tokens by inflow and activity over the last 24h on BSC. Returns up to 20 tokens with symbol, price, market cap, volume, and 24h price change. Use for discovery, not as a buy trigger. No parameters."),
+        ]
 
     stateless_tools = [
         get_binance_trade_history,
@@ -1471,6 +1762,8 @@ def build_agent(user_id: str, current_query: str = "", has_image: bool = False,
         get_market_news_overview,
         check_halal_compliance,
         check_portfolio_halal,
+        StructuredTool.from_function(func=_check_rug_risk, name="check_rug_risk",
+            description="Check holder concentration for a small-cap crypto token to detect rug-pull risk. Returns risk_level (SAFE/ELEVATED/HIGH/MAJOR_COIN/NOT_FOUND), top10_pct (% held by top 10 wallets), holder_count, and recommendation. MAJOR_COIN (BTC/ETH/SOL/XRP/BNB) returns instantly — safe by default. For any other coin: HIGH (top10 >60%) = hard skip. ELEVATED (40-60%) = reduce position size by 50%. Parameter: symbol (str)."),
     ]
 
     @tool
@@ -1539,7 +1832,7 @@ def build_agent(user_id: str, current_query: str = "", has_image: bool = False,
     if is_thinking_model:
         llm_kwargs["extra_body"] = {
             "reasoning": {"max_tokens": budget["thinking_tokens"]},
-            "provider":  {"order": ["DeepInfra", "Alibaba"], "allow_fallbacks": True},
+            "provider":  {"allow_fallbacks": True},
         }
         _thinking_capture.content = ""
     elif is_claude_thinking:

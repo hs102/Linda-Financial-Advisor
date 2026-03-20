@@ -349,24 +349,90 @@ def _clean_url(url: str) -> str:
 #  URL Extraction
 # ═══════════════════════════════════════════════════════════════
 
+_JINA_FAIL_MARKERS = ("403 Forbidden", "401 Unauthorized", "Access Denied", "blocked", "captcha")
+
+def _extract_url_jina(url: str) -> dict[str, Any]:
+    """
+    Extract URL content via Jina Reader (r.jina.ai).
+    Free, no API key, handles JS-heavy pages. Returns clean markdown.
+    Returns {"error": ...} on failure so caller can fallback to Tavily.
+    """
+    import requests as _req
+    jina_url = f"https://r.jina.ai/{url}"
+    try:
+        r = _req.get(jina_url, timeout=30, headers={"Accept": "text/plain"})
+        r.raise_for_status()
+        content = r.text.strip()
+        if not content:
+            return {"error": "Jina returned empty content"}
+        # Jina returns 200 even when the target site blocks it — detect via content
+        first_500 = content[:500].lower()
+        if any(m.lower() in first_500 for m in _JINA_FAIL_MARKERS):
+            return {"error": f"Jina: target site blocked scraping ({content[:80].strip()})"}
+        if len(content) > 6000:
+            content = content[:6000] + "\n\n[Content truncated]"
+        log.info("[JINA] Extracted %d chars from %s", len(content), url)
+        return {
+            "mode":    "jina",
+            "url":     url,
+            "title":   "",
+            "content": content,
+            "source":  "jina",
+        }
+    except Exception as exc:
+        log.warning("[JINA] extract failed for %s: %s", url, exc)
+        return {"error": str(exc)}
+
+
+def extract_urls_parallel(urls: list[str], max_workers: int = 5) -> list[dict[str, Any]]:
+    """
+    Extract multiple URLs simultaneously using Jina (with Tavily fallback per URL).
+    Much faster than calling extract_url() in a loop — all requests fire at once.
+
+    Args:
+        urls: list of URLs to extract
+        max_workers: max parallel threads (default 5, Jina is free so no credit concern)
+
+    Returns:
+        list of result dicts in the same order as input urls
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    results: list[dict | None] = [None] * len(urls)
+
+    def _fetch(idx: int, url: str) -> tuple[int, dict]:
+        return idx, extract_url(url)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {pool.submit(_fetch, i, url): i for i, url in enumerate(urls)}
+        for future in as_completed(futures):
+            idx, result = future.result()
+            results[idx] = result
+
+    return results
+
+
 def extract_url(url: str, query: str = "", advanced: bool = False) -> dict[str, Any]:
     """
-    Extract the full content of a specific URL via Tavily.
+    Extract the full content of a specific URL.
 
-    Always creates a FRESH TavilyClient per call — do NOT use the module-level
-    singleton here. Sites like LinkedIn set session cookies during the first
-    request; a reused HTTP session carries those cookies into subsequent calls,
-    causing every call after the first to hit the login wall. A fresh client
-    (fresh HTTP session) exactly matches the Tavily sandbox behaviour.
+    Routes through Jina Reader (r.jina.ai) when USE_JINA_EXTRACT=True (default).
+    Falls back to Tavily extract if Jina fails or USE_JINA_EXTRACT=False.
 
-    Retry chain:
-      1. extract_depth="basic"    — normal sites only (skipped for JS-heavy sites)
-      2. extract_depth="advanced" — always attempted if step 1 is empty/fails,
-                                    or if step 1 returned an auth-wall page
+    Tavily retry chain (when used):
+      1. extract_depth="basic"    — normal sites
+      2. extract_depth="advanced" — JS-heavy or auth-wall sites
     """
-    # Strip tracking params (LinkedIn lipi etc.) before any API call
+    from config import USE_JINA_EXTRACT
+
+    # Strip tracking params before any API call
     url = _clean_url(url)
-    log.debug("extract_url: cleaned url = %s", url)
+    log.debug("extract_url: cleaned url = %s (jina=%s)", url, USE_JINA_EXTRACT)
+
+    if USE_JINA_EXTRACT:
+        result = _extract_url_jina(url)
+        if "error" not in result:
+            return result
+        log.info("[JINA] Failed — falling back to Tavily for %s", url)
     try:
         from tavily import TavilyClient
         from config import TAVILY_API_KEY

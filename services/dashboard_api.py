@@ -452,3 +452,86 @@ def get_learning_notes(user_id: str) -> list[dict]:
         return []
     finally:
         conn.close()
+
+
+def get_equity_curve(user_id: str, days: int = 90) -> list[dict]:
+    """
+    Equity curve from networth_daily.
+
+    Returns [{date, total_usd, drawdown_pct}] ordered oldest→newest.
+    drawdown_pct = how far below the all-time peak we are today (0 = at peak, -ve = drawdown).
+    """
+    conn = _connect()
+    try:
+        if days == 0:
+            rows = conn.execute(
+                "SELECT date, total_usd FROM networth_daily WHERE user_id = ? ORDER BY date ASC",
+                (user_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT date, total_usd FROM networth_daily WHERE user_id = ? "
+                "  AND date >= date('now', ? || ' days') ORDER BY date ASC",
+                (user_id, f"-{days}"),
+            ).fetchall()
+
+        if not rows:
+            return []
+
+        result = []
+        peak = 0.0
+        for r in rows:
+            value = float(r["total_usd"] or 0)
+            if value > peak:
+                peak = value
+            drawdown_pct = round((value - peak) / peak * 100, 2) if peak > 0 else 0.0
+            result.append({
+                "date":          r["date"],
+                "total_usd":     round(value, 2),
+                "drawdown_pct":  drawdown_pct,
+                "at_peak":       drawdown_pct >= -0.1,
+            })
+        return result
+    except Exception as exc:
+        log.debug("get_equity_curve failed: %s", exc)
+        return []
+    finally:
+        conn.close()
+
+
+def get_pnl_attribution(user_id: str) -> list[dict]:
+    """
+    P&L breakdown by symbol from completed tracked trades.
+
+    Returns [{symbol, total_pnl, trade_count, win_count, win_rate}]
+    ordered by total_pnl descending (best performers first).
+    """
+    conn = _connect()
+    try:
+        rows = conn.execute("""
+            SELECT symbol,
+                   SUM(final_pnl)        AS total_pnl,
+                   COUNT(*)              AS trade_count,
+                   SUM(CASE WHEN final_pnl > 0 THEN 1 ELSE 0 END) AS win_count
+            FROM tracked_trades
+            WHERE user_id = ? AND status = 'completed' AND final_pnl IS NOT NULL
+            GROUP BY symbol
+            ORDER BY total_pnl DESC
+        """, (user_id,)).fetchall()
+
+        return [
+            {
+                "symbol":      r["symbol"],
+                "total_pnl":   round(float(r["total_pnl"] or 0), 2),
+                "trade_count": int(r["trade_count"]),
+                "win_count":   int(r["win_count"]),
+                "win_rate":    round(int(r["win_count"]) / max(int(r["trade_count"]), 1) * 100, 1),
+                "profitable":  float(r["total_pnl"] or 0) > 0,
+            }
+            for r in rows
+        ]
+    except Exception as exc:
+        log.debug("get_pnl_attribution failed: %s", exc)
+        return []
+    finally:
+        conn.close()

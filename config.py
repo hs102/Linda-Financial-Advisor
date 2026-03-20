@@ -38,22 +38,37 @@ OPENROUTER_BASE_URL: str = "https://openrouter.ai/api/v1"
 # ============================================================
 
 # ── Heavy model toggle ────────────────────────────────────
-# Set HEAVY_MODEL_PROVIDER in .env to switch between:
-#   "qwen"   → Qwen3 235B A22B Thinking 2507  ($0.11/$0.60 per M, slow ~2min, internal reasoning)
-#   "sonnet" → Claude Sonnet 4.6              ($3/$15 per M, fast, best agentic quality)
-#   "haiku"  → Claude Haiku 4.5              ($1/$5 per M, fastest Claude, good quality)
+# Set MODEL_HEAVY_PROVIDER in .env to switch between:
+#   "mimo_pro" → Xiaomi MiMo-V2-Pro     ($1/$3 per M, thinking, near-Opus agentic quality) ← RECOMMENDED
+#   "sonnet"   → Claude Sonnet 4.6      ($3/$15 per M, best agentic quality, most expensive)
+#   "haiku"    → Claude Haiku 4.5       ($1/$5 per M, fastest Claude, good quality)
+#   "kimi"     → Kimi K2.5              ($0.45/$2.20 per M, thinking, strong tool calling)
+#   "mimo"     → Xiaomi MiMo-V2-Omni   ($0.40/$2.00 per M, thinking, cheapest option)
+#   "qwen"     → Qwen3 235B A22B        ($0.15/$1.50 per M, slow ~2min, internal reasoning)
 HEAVY_MODEL_PROVIDER: str = os.getenv("MODEL_HEAVY_PROVIDER", "sonnet").lower()
 
 MODEL_HEAVY_QWEN: str        = "qwen/qwen3-235b-a22b-thinking-2507"
 MODEL_HEAVY_SONNET: str      = "anthropic/claude-sonnet-4-6"
 MODEL_HEAVY_SONNET_PREV: str = "anthropic/claude-sonnet-4.5"   # fallback if Sonnet 4.6 rate-limited
 MODEL_HEAVY_HAIKU: str       = "anthropic/claude-haiku-4.5"
+MODEL_HEAVY_KIMI: str        = "moonshotai/kimi-k2.5"          # thinking, excellent tool calling
+MODEL_HEAVY_MIMO: str        = "xiaomi/mimo-v2-omni"           # cheapest with thinking
+MODEL_HEAVY_MIMO_PRO: str    = "xiaomi/mimo-v2-pro"            # near-Opus quality, $1/$3
 
-# Tier 1 — Heavy reasoning (deep portfolio analysis, complex strategy)
+# Tier 1 — Heavy reasoning (deep portfolio analysis, complex strategy, conversational TRADE_ENTRY)
 MODEL_HEAVY: str = {
-    "sonnet": MODEL_HEAVY_SONNET,
-    "haiku":  MODEL_HEAVY_HAIKU,
+    "sonnet":   MODEL_HEAVY_SONNET,
+    "haiku":    MODEL_HEAVY_HAIKU,
+    "kimi":     MODEL_HEAVY_KIMI,
+    "mimo":     MODEL_HEAVY_MIMO,
+    "mimo_pro": MODEL_HEAVY_MIMO_PRO,
 }.get(HEAVY_MODEL_PROVIDER, MODEL_HEAVY_QWEN)
+
+# Autonomous scan Phase 2b execution model (separate from MODEL_HEAVY)
+# All analysis is pre-loaded — this model only needs to call execute_buy/sell and write summary.
+# Kimi K2.5 default: thinking + excellent tool calling at 85% cheaper than Sonnet.
+# Override via .env: MODEL_SCAN=anthropic/claude-sonnet-4-6 to use Sonnet for scan execution.
+MODEL_SCAN: str = os.getenv("MODEL_SCAN", "moonshotai/kimi-k2.5")
 
 # Tier 2 — Standard tasks (most of Linda's daily work)
 # Gemini 2.5 Flash: proven workhorse, great for agentic tool calling
@@ -111,7 +126,7 @@ CLAUDE_THINKING_MODELS: list[str] = [
 # ── Token budgets per model tier ─────────────────────────────
 # These are MAXIMUMS — the model uses only what it needs, never pads to hit the limit
 TOKEN_BUDGETS: dict[str, dict] = {
-    "heavy":        {"max_tokens": 7000, "thinking_tokens": 4000, "output_tokens": 3000},
+    "heavy":        {"max_tokens": 12000, "thinking_tokens": 4000, "output_tokens": 8000},
     "heavy_claude": {"max_tokens": 16000, "thinking_tokens": 10000, "output_tokens": 6000},
     "standard":     {"max_tokens": 3000, "thinking_tokens": 0,    "output_tokens": 3000},
     "lite":         {"max_tokens": 2000, "thinking_tokens": 0,    "output_tokens": 2000},
@@ -207,6 +222,17 @@ T212_API_SECRET: str = os.getenv("212secret", "")
 
 # ── Tavily (web search / URL extraction) ─────────────────────
 TAVILY_API_KEY: str = os.getenv("TAVILY_API_KEY", "")
+
+# ── CryptoPanic (news-based social sentiment per coin) ───────
+# Free tier: https://cryptopanic.com/developers/api/
+# Set CRYPTOPANIC_API_KEY in .env to enable social sentiment tool.
+# Without it, the tool returns "unavailable" (non-fatal, trades still proceed).
+CRYPTOPANIC_API_KEY: str = os.getenv("CRYPTOPANIC_API_KEY", "")
+
+# ── Jina Reader (URL extraction) ─────────────────────────────
+# USE_JINA_EXTRACT=True  → route extract_url through r.jina.ai (free, no key, better JS handling)
+# USE_JINA_EXTRACT=False → use Tavily extract (default, costs Tavily credits)
+USE_JINA_EXTRACT: bool = os.getenv("USE_JINA_EXTRACT", "true").lower() == "true"
 
 # ─────────────────────────────────────────────────────────────
 #  DEBUG / TESTING TOGGLES

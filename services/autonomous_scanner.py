@@ -27,7 +27,7 @@ log = logging.getLogger(__name__)
 # AND the 4h safety net both fire at the same time (or within a short window).
 _last_market_scan: dict[str, datetime] = {}
 _scan_lock = threading.Lock()
-_MIN_SCAN_INTERVAL_MINUTES = 30  # skip if last scan was < 30 min ago
+_MIN_SCAN_INTERVAL_MINUTES = 120  # skip if last scan was < 2h ago — prevents repeat scans for persistent oversold conditions
 
 # Core watchlist — always scanned. These are Yaseen's main holdings + top halal cryptos.
 WATCHLIST = ["BTC", "ETH", "SOL", "XRP", "BNB", "ADA", "AVAX", "LINK"]
@@ -44,8 +44,8 @@ RSI_OVERBOUGHT = 70
 RSI_OVERSOLD   = 32
 
 # P&L thresholds for automatic exits
-TAKE_PROFIT_PCT_1  = 15.0   # At +15%: sell 50%
-TAKE_PROFIT_PCT_2  = 25.0   # At +25%: sell another 50% of remaining
+TAKE_PROFIT_PCT_1  = 15.0   # At +15%: sell 50% (TP1 — lock half the gain)
+TAKE_PROFIT_PCT_2  = 32.0   # At +32%: sell remaining 50% (hard backstop — trailing stop should fire first)
 STOP_LOSS_PCT      = -5.0   # At -5%: sell all (stop-loss)
 
 # Minimum hours between trades on the same symbol (prevents churning)
@@ -195,6 +195,71 @@ def _get_portfolio_total_usd(user_id: str) -> float:
     except Exception as exc:
         log.warning("_get_portfolio_total_usd failed for %s: %s", user_id, exc)
         return 0.0
+
+
+def _build_and_send_portfolio_chart(
+    user_id: str,
+    look_back_days: int = 7,
+    title: str = "Portfolio Trend",
+    note: str = "",
+) -> bool:
+    """
+    Fetch the last `look_back_days` daily snapshots from networth_daily,
+    append the current live portfolio value, render a line chart, and send
+    it to Telegram as a PNG photo.  Returns True on success.
+    """
+    try:
+        from services.memory import _connect
+        from utils.chart_image import create_portfolio_chart
+        from services.telegram_handler import send_photo
+        from config import TELEGRAM_ALLOWED_CHAT_ID
+
+        # ── Fetch historical snapshots ────────────────────────
+        conn = _connect()
+        rows = conn.execute(
+            "SELECT date, total_usd FROM networth_daily "
+            "WHERE user_id = ? ORDER BY date DESC LIMIT ?",
+            (user_id, look_back_days),
+        ).fetchall()
+        conn.close()
+
+        rows = sorted(rows, key=lambda r: r["date"])   # ascending
+
+        labels: list[str] = []
+        values: list[float] = []
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        for row in rows:
+            try:
+                dt = datetime.strptime(row["date"], "%Y-%m-%d")
+                lbl = dt.strftime("%-d %b") if row["date"] != today_str else "Today"
+            except Exception:
+                lbl = row["date"][-5:]   # fallback: "03-20"
+            labels.append(lbl)
+            values.append(float(row["total_usd"]))
+
+        # ── Append live current value ─────────────────────────
+        live_val = _get_portfolio_total_usd(user_id)
+
+        # If today already has a snapshot, replace it with the live reading
+        if labels and labels[-1] == "Today":
+            values[-1] = live_val
+        else:
+            labels.append("Now")
+            values.append(live_val)
+
+        if not values:
+            log.warning("_build_and_send_portfolio_chart: no data for %s", user_id)
+            return False
+
+        buf = create_portfolio_chart(labels, values, title=title, note=note)
+        ok  = send_photo(TELEGRAM_ALLOWED_CHAT_ID, buf)
+        if not ok:
+            log.warning("_build_and_send_portfolio_chart: send_photo returned False")
+        return ok
+    except Exception as exc:
+        log.error("_build_and_send_portfolio_chart failed for %s: %s", user_id, exc)
+        return False
 
 
 def _get_avg_entry(user_id: str, symbol: str) -> float | None:
@@ -995,11 +1060,50 @@ def market_scan(user_id: str) -> dict:
         if fear_greed else "Market sentiment: unavailable"
     )
 
+    # ── Market regime (BTC 50/200 MA) ─────────────────────────
+    _regime_label = "NEUTRAL"   # used below to set scoring thresholds
+    try:
+        from services.crypto_prices import get_btc_regime
+        _regime = get_btc_regime()
+        _regime_label = _regime.get("regime", "NEUTRAL")
+        if _regime_label == "BEAR":
+            regime_line = (
+                f"MARKET REGIME: BEAR (BTC Death Cross) — MA50 ${_regime['ma50']:,.0f} < "
+                f"MA200 ${_regime['ma200']:,.0f}. Tightest criteria only — high-conviction entries only."
+            )
+        elif _regime_label == "BULL":
+            regime_line = (
+                f"Market regime: BULL (BTC Golden Cross) — MA50 ${_regime['ma50']:,.0f} > "
+                f"MA200 ${_regime['ma200']:,.0f}. Standard thresholds apply."
+            )
+        else:
+            regime_line = "Market regime: NEUTRAL — standard thresholds apply."
+    except Exception as _re:
+        regime_line = "Market regime: unavailable (assume NEUTRAL)."
+
+    # Regime-conditional scoring thresholds (concrete numbers LLM must follow)
+    if _regime_label == "BEAR":
+        _rsi_buy_threshold  = 28    # tighter than standard 40 — absorbs bear-market whipsaws
+        _score_safe         = 6     # safe coins (BTC/ETH/SOL/XRP) need 6+ in bear
+        _score_alt          = 7     # altcoins need 7+ in bear (very high bar)
+        _position_note      = "BEAR REGIME: Reduce buy size by 30% from the adaptive amount above."
+    elif _regime_label == "BULL":
+        _rsi_buy_threshold  = 38    # slightly relaxed — bull trends support higher entries
+        _score_safe         = 4     # standard safe coin threshold in bull
+        _score_alt          = 5     # standard altcoin threshold in bull
+        _position_note      = "BULL REGIME: Full adaptive position size OK."
+    else:
+        _rsi_buy_threshold  = 35
+        _score_safe         = 5
+        _score_alt          = 6
+        _position_note      = ""
+
     gather_prompt = (
         f"SCAN DATA GATHERING — collect all market data and score coins. "
         f"DO NOT call execute_buy or execute_sell. This is analysis only.\n\n"
         f"Portfolio total: ${portfolio_total_usd:.2f} | Buy size: ${adaptive_amount:.0f}\n"
         f"{fg_line}\n"
+        f"{regime_line}\n"
         f"Core watchlist: {watchlist_str}\n\n"
         f"Recent trades (avoid repeating):\n{recent_trades}\n\n"
         f"TOOL CALL ORDER:\n"
@@ -1008,11 +1112,20 @@ def market_scan(user_id: str) -> dict:
         f"3. get_multiple_crypto_history('BTC,ETH,SOL,XRP,BNB,ADA,AVAX,LINK,<top3trending>', days=30) — "
         f"ONE call for ALL coins. Returns RSI(14), MACD histogram, volume_ratio, change_pct_7d, "
         f"change_pct_30d, ma20_signal.\n"
-        f"4. check_rotation_opportunities() — identify held coins to swap\n"
+        f"4. check_rotation_opportunities() — read as context, not as an order to trade.\n"
+        f"   • free_usdt: how much cash is available. Low USDT means rotation is worth considering IF the setup warrants it — not a mandate.\n"
+        f"   • rotation_candidates: ranked by confidence. Only act on them if the buy candidate is genuinely stronger than the held coin.\n"
+        f"   • BTC and ETH need sell_score >= 4 before considering rotation — do not rotate core stores of value on minor signals.\n"
+        f"   • Core watchlist coins (BTC/ETH/SOL/XRP/BNB/ADA/AVAX/LINK) are preferred buy targets over trending coins.\n"
+        f"   • Trending coin rotations only if buy_score >= 5 and halal-confirmed. No trade is always valid.\n"
         f"5. search_financial_news('crypto market') — recent headlines\n"
-        f"6. HALAL CHECK: For trending coins NOT in the core watchlist, call check_halal_compliance.\n\n"
+        f"6. HALAL CHECK: For trending coins NOT in the core watchlist, call check_halal_compliance.\n"
+        f"   If Haram → skip immediately.\n"
+        f"7. RUG RISK CHECK: For any coin NOT in [BTC,ETH,SOL,XRP,BNB,ADA,AVAX,LINK], call check_rug_risk(symbol).\n"
+        f"   HIGH (top 10 holders >60%) = hard skip — do not include in DECISION_CANDIDATES.\n"
+        f"   ELEVATED (40-60%) = proceed only if score >= threshold+1 AND use half position size.\n\n"
         f"SCORING — tally each coin:\n"
-        f"  +2 pts: RSI < 40 (oversold) OR RSI < 45 + Fear&Greed < 25\n"
+        f"  +2 pts: RSI < {_rsi_buy_threshold} (oversold per current regime) OR RSI < 45 + Fear&Greed < 25\n"
         f"  +2 pts: MACD histogram > 0 (bullish)\n"
         f"  +1 pt:  7d trend positive\n"
         f"  +1 pt:  30d trend not deeply negative (> -20%)\n"
@@ -1020,14 +1133,20 @@ def market_scan(user_id: str) -> dict:
         f"  +1 pt:  Positive news catalyst\n"
         f"  +2 pts: Fear & Greed < 25\n"
         f"  +1 pt:  SAFE COIN BONUS — BTC, ETH, XRP, SOL\n"
-        f"  THRESHOLD: score >= 5 for safe coins, >= 6 for altcoins\n"
-        f"  If Fear & Greed > 75: raise thresholds by 1\n"
+        f"  THRESHOLD: score >= {_score_safe} for safe coins (BTC/ETH/SOL/XRP), >= {_score_alt} for altcoins\n"
+        f"  If Fear & Greed > 75: raise thresholds by 1 more\n"
+        f"  {_position_note}\n"
         f"  {cooldown_note}\n\n"
         f"SELL SIGNALS (note if a held coin meets any):\n"
         f"  • RSI > 72 AND in profit\n"
         f"  • MACD bearish crossover AND RSI > 60\n"
         f"  • Price >15% above MA20\n"
-        f"  • Strong confirmed bad news\n\n"
+        f"  • Strong confirmed bad news\n"
+        f"ROTATION (consider, do not force):\n"
+        f"  • Only rotate if: held coin is clearly weakening (sell_score >= 2) AND buy candidate is strong (buy_score >= 5)\n"
+        f"  • BTC/ETH: require sell_score >= 4 before even considering rotation\n"
+        f"  • Low free_usdt makes rotation worth evaluating — but only if the setup independently justifies it\n"
+        f"  • Partial rotation (50%) is preferred over full exit when sell signal is moderate\n\n"
         f"OUTPUT FORMAT — one line per coin scored:\n"
         f"  coin | score=X | RSI=X | MACD=bullish/bearish | 7d=X% | vol=X | news=pos/neg/neutral | verdict\n\n"
         f"FINAL LINE (mandatory, exact format):\n"
@@ -1047,31 +1166,102 @@ def market_scan(user_id: str) -> dict:
     if candidates:
         log.info("[2h scan] Phase 2b (Sonnet) triggered for candidates: %s", candidates)
         candidates_str = ", ".join(candidates)
+
+        # ── Pre-fetch everything Sonnet would spend API calls on ──────────────
+        # Debate (Gemini Flash), volatility (Binance API), risk (SQLite) are all
+        # fetched here in Python — zero Sonnet calls. Sonnet then only needs to
+        # read the results and call execute_buy/sell (~2 loops instead of ~4-5).
+        from services.debate import run_trade_debate
+        from services.agent import get_asset_volatility
+        from services.risk_manager import RiskManager
+
+        pre_fetched_blocks = []
+
+        # Risk status — one call covers all candidates
+        try:
+            rm = RiskManager()
+            risk_status = rm.get_risk_status(user_id, portfolio_total_usd)
+            pre_fetched_blocks.append(
+                f"=== RISK STATUS (pre-fetched) ===\n"
+                f"open_positions={risk_status.get('open_positions',0)} | "
+                f"daily_pnl_pct={risk_status.get('daily_pnl_pct','?')} | "
+                f"can_trade={risk_status.get('can_trade',True)} | "
+                f"market_regime={risk_status.get('market_regime','NEUTRAL')} | "
+                f"risk_flags={risk_status.get('risk_flags', [])}"
+            )
+            risk_blocked = not risk_status.get("can_trade", True)
+            risk_block_reason = risk_status.get("block_reason", "")
+        except Exception as exc:
+            log.warning("[2h scan] Pre-fetch risk_status failed: %s", exc)
+            risk_blocked = False
+            risk_block_reason = ""
+            pre_fetched_blocks.append("=== RISK STATUS: unavailable — proceed with caution ===")
+
+        # Debate + volatility per candidate
+        for sym in candidates:
+            sym = sym.strip().upper()
+            sym_block = [f"\n=== {sym} PRE-ANALYSIS ==="]
+
+            # Debate
+            try:
+                debate_result = run_trade_debate(sym)
+                sym_block.append(f"--- DEBATE ---\n{debate_result}")
+            except Exception as exc:
+                log.warning("[2h scan] Pre-fetch debate failed for %s: %s", sym, exc)
+                sym_block.append(f"--- DEBATE: unavailable ({exc}) ---")
+
+            # ATR volatility (pure Binance API — no LLM)
+            try:
+                import json as _json
+                vol_raw = get_asset_volatility(sym)
+                vol = _json.loads(vol_raw) if isinstance(vol_raw, str) else vol_raw
+                sym_block.append(
+                    f"--- VOLATILITY ---\n"
+                    f"recommended_stop_pct={vol.get('recommended_stop_pct', 5.0)} | "
+                    f"atr_pct={vol.get('atr_pct','?')} | "
+                    f"label={vol.get('volatility_label','?')}"
+                )
+            except Exception as exc:
+                log.warning("[2h scan] Pre-fetch volatility failed for %s: %s", sym, exc)
+                sym_block.append(f"--- VOLATILITY: unavailable — use fallback stop 5.0% ---")
+
+            pre_fetched_blocks.append("\n".join(sym_block))
+
+        pre_fetched_str = "\n".join(pre_fetched_blocks)
+
         decide_prompt = (
-            f"TRADE DECISION PHASE — pre-scan data collected. Candidates identified. "
-            f"Yaseen has pre-authorized execution.\n\n"
+            f"TRADE DECISION PHASE — all analysis pre-loaded. Yaseen has pre-authorized execution.\n\n"
             f"=== PRE-SCAN DATA ===\n{scan_data}\n=== END PRE-SCAN DATA ===\n\n"
-            f"CANDIDATES TO EVALUATE: {candidates_str}\n"
-            f"Buy size: ${adaptive_amount:.0f} per standalone buy\n\n"
-            f"TOOL BATCHING (mandatory — minimise total LLM calls):\n"
-            f"• Call 1: debate_trade for ALL candidates in one message simultaneously\n"
-            f"• Call 2: get_asset_volatility for all BUY candidates + get_risk_status() together\n"
-            f"• Call 3: execute_buy/sell only for those that pass debate + risk\n\n"
-            f"FOR EACH BUY CANDIDATE:\n"
-            f"- debate_trade(symbol) — if bull clearly wins: proceed. If tied or bear wins: SKIP.\n"
-            f"- get_asset_volatility(symbol) — pass stop_loss_pct to execute_buy\n"
-            f"- get_risk_status() — if blocked: SKIP\n"
-            f"- execute_buy if all checks pass\n\n"
-            f"FOR SELL CANDIDATES:\n"
-            f"- get_risk_status() then execute_sell(symbol, pct=1.0 or 0.5)\n\n"
-            f"CRITICAL: No trade is always valid. Do not force. Max 3 round-trips total.\n\n"
+            f"{pre_fetched_str}\n\n"
+            f"CANDIDATES: {candidates_str} | Buy size: ${adaptive_amount:.0f}\n\n"
+            f"ALL debate verdicts and volatility data are above — do NOT call debate_trade or "
+            f"get_asset_volatility or get_risk_status again. That data is already loaded.\n\n"
+            f"YOUR ONLY TOOL CALLS:\n"
+            f"• execute_buy(symbol, quantity_usdt, stop_loss_pct, linda_reasoning) "
+            f"  — use recommended_stop_pct from volatility above\n"
+            f"• execute_sell(symbol, quantity, pct, stop_loss_order_id, linda_reasoning)\n\n"
+            f"REGIME RULES ({_regime_label}):\n"
+            f"{'- BEAR MARKET: Only execute buys with RSI < 28 AND score >= 6 (safe coins) or >= 7 (alts). Reduce position size 30% from the buy size above. When in doubt → SKIP.' if _regime_label == 'BEAR' else ''}"
+            f"{'- BULL MARKET: Standard thresholds. Full position size OK. Slightly relaxed RSI (< 38 acceptable).' if _regime_label == 'BULL' else ''}"
+            f"{'- NEUTRAL: Standard thresholds (RSI < 35, score >= 5 safe / >= 6 alts).' if _regime_label == 'NEUTRAL' else ''}\n\n"
+            f"DECISION RULES:\n"
+            f"- If FACILITATOR VERDICT says BEAR prevailed → SKIP\n"
+            f"- If risk can_trade=False → SKIP all buys ({risk_block_reason})\n"
+            f"- If bear wins debate → SKIP even if RSI is low\n"
+            f"- No trade is always valid — do not force\n\n"
+            f"ROTATION EXECUTION (if rotating a coin):\n"
+            f"- Call execute_sell FIRST, then execute_buy with the freed capital\n"
+            f"- PARTIAL rotation: use pct=0.5 in execute_sell (sell 50% of position)\n"
+            f"- FULL rotation: use pct=1.0 in execute_sell (sell entire position)\n"
+            f"- Always include linda_reasoning in both calls explaining why this coin is being rotated out\n\n"
             f"Reply: one line per candidate. "
             f"Executed: coin | BUY/SELL | $amount | price | Confidence: X% | reason. "
             f"Skipped: coin | SKIP | reason."
         )
-        sonnet_response = _invoke_linda(user_id, decide_prompt, use_heavy_model=True,
-                                        recursion_limit=10)
-        log.info("[2h scan] Phase 2b (Sonnet) complete. Output: %s",
+        from config import MODEL_SCAN as _MODEL_SCAN
+        sonnet_response = _invoke_linda(user_id, decide_prompt, force_model=_MODEL_SCAN,
+                                        recursion_limit=5)
+        log.info("[2h scan] Phase 2b (%s) complete. Output: %s", _MODEL_SCAN,
                  sonnet_response[:300] if sonnet_response else "(empty)")
         if sonnet_response:
             linda_response = scan_data + "\n\n=== DECISION ===\n" + sonnet_response
@@ -1109,10 +1299,25 @@ def morning_briefing(user_id: str) -> dict:
         if fear_greed else "Market sentiment: unavailable"
     )
 
+    # Pre-fetch Binance Web3 trending tokens for discovery section
+    _binance_trending_line = ""
+    try:
+        from services.binance_signals import get_trending_tokens_binance
+        _bt = get_trending_tokens_binance(chain_id="56", limit=5)
+        if _bt:
+            _bt_str = ", ".join(
+                f"{t['symbol']} ({t['price_change_24h']:+.1f}%)" for t in _bt if t.get("symbol")
+            )
+            _binance_trending_line = f"Binance Web3 trending (BSC, 24h): {_bt_str}"
+    except Exception as _bte:
+        log.debug("Binance trending fetch skipped: %s", _bte)
+
     prompt = (
         f"MORNING BRIEFING — daily report, Yaseen pre-authorized. 09:00 UTC.\n\n"
         f"Portfolio total: ${portfolio_total_usd:.2f} | {fg_line}\n"
-        f"Core watchlist (for opportunity scan only): {watchlist_str}\n\n"
+        f"Core watchlist (for opportunity scan only): {watchlist_str}\n"
+        + (f"{_binance_trending_line}\n" if _binance_trending_line else "")
+        + f"\n"
         f"TOOL CALL ORDER — call ALL of these before writing anything:\n"
         f"1. get_binance_portfolio — get ACTUAL current holdings. This defines what goes in Holdings section.\n"
         f"2. get_trending_crypto — top 3 trending coins to check as entry opportunities\n"
@@ -1127,8 +1332,8 @@ def morning_briefing(user_id: str) -> dict:
         f"*Portfolio:* $[total from get_binance_portfolio] ([breakdown of held coins])\n\n"
         f"*Holdings Checklist:* (ONLY coins returned by get_binance_portfolio — no others)\n"
         f"• [coin]: $[price] | RSI=[num] ([oversold/neutral/overbought]) | MACD: [bullish/bearish] | "
-        f"7d: [%] | P&L: [% vs avg entry if known] → [HOLD/SELL] — [1-sentence reason]\n\n"
-        f"*Best Entry Opportunities:* (from watchlist + trending — ONLY flag if RSI < 40 AND MACD histogram > 0, or strong catalyst)\n"
+        f"7d: [%] | P&L: [% vs avg entry if known] → [HOLD or SELL — NEVER BUY; buy decisions go through TRADE_ENTRY] — [1-sentence reason]\n\n"
+        f"*Best Entry Opportunities:* (from watchlist + trending — ONLY flag if RSI < 35 AND MACD histogram > 0, or very strong catalyst. Do NOT flag coins with RSI > 55 — they are not oversold.)\n"
         f"• [coin]: $[price] | RSI=[num] | MACD: [histogram] | Halal: ✅/❌ | [why interesting or skip]\n"
         f"  PRIORITY: BTC, ETH, XRP, SOL — prefer these over altcoins when RSI + MACD are comparable.\n"
         f"  RULE: For coins NOT in {watchlist_str}, call check_halal_compliance first. Skip if Haram.\n"
@@ -1157,6 +1362,14 @@ def morning_briefing(user_id: str) -> dict:
         from config import TELEGRAM_ALLOWED_CHAT_ID
         send_message(TELEGRAM_ALLOWED_CHAT_ID, f"🌅 {linda_response}")
         log.info("Morning briefing sent to Telegram for user %s", user_id)
+
+        # Send portfolio chart — 7-day trend up to today's live value
+        _build_and_send_portfolio_chart(
+            user_id,
+            look_back_days=7,
+            title="Portfolio — 7-Day Trend",
+            note="Daily snapshots + live value",
+        )
     except Exception as exc:
         log.error("Failed to send morning briefing: %s", exc)
 
@@ -1246,6 +1459,14 @@ def hourly_pre_scan(user_id: str) -> dict:
     """
     signals: list[str] = []
 
+    # Regime-aware RSI buy threshold — tighter in bear market to avoid false entries
+    try:
+        from services.crypto_prices import get_btc_regime as _gbr
+        _pre_regime = _gbr().get("regime", "NEUTRAL")
+    except Exception:
+        _pre_regime = "NEUTRAL"
+    _effective_rsi_buy = 28 if _pre_regime == "BEAR" else (38 if _pre_regime == "BULL" else _PRE_SCAN_RSI_BUY)
+
     for symbol in WATCHLIST:
         info = _quick_rsi(symbol)
         if not info:
@@ -1253,12 +1474,30 @@ def hourly_pre_scan(user_id: str) -> dict:
         rsi    = info["rsi"]
         change = info["change_pct_14d"]
 
-        if rsi < _PRE_SCAN_RSI_BUY:
-            signals.append(f"{symbol} RSI={rsi:.0f} (oversold)")
+        if rsi < _effective_rsi_buy:
+            signals.append(f"{symbol} RSI={rsi:.0f} (oversold — {_pre_regime} regime)")
         elif rsi > _PRE_SCAN_RSI_SELL:
             signals.append(f"{symbol} RSI={rsi:.0f} (overbought — check holdings)")
-        elif change > _PRE_SCAN_MOMENTUM and _PRE_SCAN_RSI_BUY < rsi < 65:
+        elif change > _PRE_SCAN_MOMENTUM and _effective_rsi_buy < rsi < 65:
             signals.append(f"{symbol} +{change:.1f}% momentum (RSI={rsi:.0f})")
+
+    # Also check any held coins NOT in the watchlist for overbought/rotation signals
+    # (covers trending coins Yaseen may hold that aren't in WATCHLIST)
+    try:
+        held_portfolio = _get_portfolio(user_id)
+        watchlist_set = set(WATCHLIST)
+        for holding in held_portfolio:
+            sym = holding.get("symbol", "").upper()
+            if sym in watchlist_set:
+                continue  # already checked in the loop above
+            info = _quick_rsi(sym)
+            if not info:
+                continue
+            rsi = info["rsi"]
+            if rsi > _PRE_SCAN_RSI_SELL:
+                signals.append(f"{sym} RSI={rsi:.0f} (held coin overbought — check rotation)")
+    except Exception as _exc:
+        log.debug("[1h pre-scan] held-coin check failed: %s", _exc)
 
     if signals:
         log.info("[1h pre-scan] Signals: %s — triggering Claude scan", signals)
@@ -1287,3 +1526,65 @@ def morning_briefing_all_users() -> None:
 def daily_autonomous_scan_all_users() -> None:
     """Backwards-compatible alias — same as morning_briefing_all_users."""
     morning_briefing_all_users()
+
+
+def evening_briefing(user_id: str) -> dict:
+    """
+    Runs daily at 17:00 UTC (20:00 Bahrain time).
+
+    Sends a lightweight end-of-day portfolio snapshot to Telegram:
+    - Text summary: current value, start-of-day value, today's P&L
+    - Chart: 7-day trend with today's live close value as the final point
+
+    No LLM call — pure data, zero AI cost.
+    """
+    log.info("[evening briefing] Starting for user %s", user_id)
+    try:
+        from services.memory import _connect
+        from services.telegram_handler import send_message
+        from config import TELEGRAM_ALLOWED_CHAT_ID
+
+        live_val  = _get_portfolio_total_usd(user_id)
+        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        conn = _connect()
+        row  = conn.execute(
+            "SELECT total_usd FROM networth_daily WHERE user_id = ? AND date = ?",
+            (user_id, today_str),
+        ).fetchone()
+        conn.close()
+
+        if row:
+            start_val  = float(row["total_usd"])
+            change_usd = live_val - start_val
+            change_pct = (change_usd / start_val * 100) if start_val > 0 else 0.0
+            sign       = "+" if change_usd >= 0 else ""
+            arrow      = "↑" if change_usd >= 0 else "↓"
+            msg = (
+                f"Evening Portfolio Check\n\n"
+                f"Current value:  ${live_val:.2f}\n"
+                f"Start of day:   ${start_val:.2f}\n"
+                f"Today's P&L:    {sign}${change_usd:.2f} ({sign}{change_pct:.1f}%) {arrow}"
+            )
+        else:
+            msg = f"Evening Portfolio Check\n\nCurrent value: ${live_val:.2f}"
+
+        send_message(TELEGRAM_ALLOWED_CHAT_ID, msg)
+
+        # Send today's-progress chart — same 7-day view, "Now" = EOD value
+        _build_and_send_portfolio_chart(
+            user_id,
+            look_back_days=7,
+            title="Today's Portfolio Progress",
+            note="Start of day snapshot  →  live close",
+        )
+
+        return {"user_id": user_id, "live_val": round(live_val, 2), "sent": True}
+    except Exception as exc:
+        log.error("[evening briefing] Failed for %s: %s", user_id, exc)
+        return {"user_id": user_id, "error": str(exc), "sent": False}
+
+
+def evening_briefing_all_users() -> None:
+    """Runs at 17:00 UTC — end-of-day portfolio snapshot + chart."""
+    _run_for_all_users(evening_briefing, "evening briefing")

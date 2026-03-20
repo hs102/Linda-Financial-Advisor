@@ -337,35 +337,34 @@ def place_oco_order(
     take_profit_price: float,
     stop_price: float,
     stop_limit_price: float,
+    trailing_delta: int = None,
 ) -> dict:
     """
     Place an OCO (One-Cancels-Other) order.
 
     Simultaneously creates:
-      - A LIMIT order at take_profit_price
-      - A STOP_LOSS_LIMIT order that triggers at stop_price, fills at stop_limit_price
+      - A LIMIT_MAKER order at take_profit_price (take-profit leg)
+      - A STOP_LOSS or STOP_LOSS_LIMIT order (stop-loss leg)
 
     When either fills, Binance cancels the other automatically.
 
     Args:
-        symbol: Asset ticker (e.g. "BTC")
-        side: "SELL" (OCO is normally used to protect an existing BUY position)
-        quantity: Amount to sell
-        take_profit_price: Limit sell price above current
-        stop_price: Price that triggers the stop-loss
-        stop_limit_price: Limit price for stop-loss fill (slightly below stop_price)
+        symbol:            Asset ticker (e.g. "BTC")
+        side:              "SELL" (OCO protects an existing BUY position)
+        quantity:          Amount to sell
+        take_profit_price: Limit sell price above current (+15% typical)
+        stop_price:        Static stop trigger price (used when trailing_delta is None)
+        stop_limit_price:  Limit fill price for static stop (0.5% below stop_price)
+        trailing_delta:    If set (int, basis points), uses trailing stop on stop leg instead
+                           of static stop. Minimum 10, maximum 3000. Overrides stop_price.
 
-    Returns combined OCO order info.
+    Returns combined OCO order info including order_list_id.
     """
     pair    = _to_usdt_pair(symbol)
     filters = get_symbol_filters(symbol)
     qty     = _round_step(quantity, filters["step_size"])
     tp      = _round_tick(take_profit_price, filters["tick_size"])
-    sp      = _round_tick(stop_price,        filters["tick_size"])
-    slp     = _round_tick(stop_limit_price,  filters["tick_size"])
 
-    # Use new /api/v3/orderList/oco endpoint (POST /api/v3/order/oco is deprecated since 2024).
-    # For a SELL OCO protecting a long: aboveType=LIMIT_MAKER (take-profit), belowType=STOP_LOSS_LIMIT
     params = {
         "symbol":               pair,
         "side":                 side.upper(),
@@ -373,13 +372,26 @@ def place_oco_order(
         # Above leg — take-profit limit order
         "aboveType":            "LIMIT_MAKER",
         "abovePrice":           f"{tp:.8f}".rstrip("0").rstrip("."),
-        # Below leg — stop-loss limit order
-        "belowType":            "STOP_LOSS_LIMIT",
-        "belowStopPrice":       f"{sp:.8f}".rstrip("0").rstrip("."),
-        "belowPrice":           f"{slp:.8f}".rstrip("0").rstrip("."),
-        "belowTimeInForce":     "GTC",
         "newOrderRespType":     "FULL",
     }
+
+    if trailing_delta is not None:
+        # Trailing stop leg — follows price upward
+        td = max(10, min(3000, int(trailing_delta)))
+        params["belowType"]          = "STOP_LOSS"
+        params["belowTrailingDelta"] = td
+        log.info("PLACING OCO+TRAILING: %s %s TP=%.6f trailingDelta=%d qty=%.8f",
+                 side.upper(), symbol, tp, td, qty)
+    else:
+        # Static stop leg
+        sp  = _round_tick(stop_price,       filters["tick_size"])
+        slp = _round_tick(stop_limit_price, filters["tick_size"])
+        params["belowType"]         = "STOP_LOSS_LIMIT"
+        params["belowStopPrice"]    = f"{sp:.8f}".rstrip("0").rstrip(".")
+        params["belowPrice"]        = f"{slp:.8f}".rstrip("0").rstrip(".")
+        params["belowTimeInForce"]  = "GTC"
+        log.info("PLACING OCO (static): %s %s TP=%.6f STOP=%.6f qty=%.8f",
+                 side.upper(), symbol, tp, sp, qty)
 
     log.info("PLACING OCO (orderList): %s %s TP=%.6f STOP=%.6f qty=%.8f", side.upper(), symbol, tp, sp, qty)
     resp_params = dict(params)
@@ -411,31 +423,54 @@ def place_oco_order(
     }
 
 
-def place_stop_loss_order(symbol: str, quantity: float, stop_price: float) -> dict:
+def place_stop_loss_order(symbol: str, quantity: float, stop_price: float,
+                          use_trailing: bool = True, stop_loss_pct: float = None) -> dict:
     """
-    Place a STOP_LOSS_LIMIT order to protect a BUY position.
+    Place a stop-loss order to protect a BUY position.
 
-    Sets stop_limit_price to 0.5% below stop_price to ensure fill.
-    Use after every BUY to always have a stop in place.
+    When use_trailing=True (default):
+      Places a STOP_LOSS (trailing) order using Binance's trailingDelta parameter.
+      trailingDelta = stop_loss_pct * 100 basis points (e.g. 5% → 500 bps).
+      Minimum 10 bps (0.1%), maximum 3000 bps (30%).
+      Advantage: the stop follows the price upward — locks in profits automatically.
+
+    When use_trailing=False:
+      Places a traditional STOP_LOSS_LIMIT order at stop_price with 0.5% slippage buffer.
     """
     filters = get_symbol_filters(symbol)
-    qty     = _round_step(quantity, filters["step_size"])
-    sp      = _round_tick(stop_price, filters["tick_size"])
-    slp     = _round_tick(stop_price * 0.995, filters["tick_size"])  # 0.5% slippage buffer
-
+    qty = _round_step(quantity, filters["step_size"])
     pair = _to_usdt_pair(symbol)
-    params = {
-        "symbol":           pair,
-        "side":             "SELL",
-        "type":             "STOP_LOSS_LIMIT",
-        "timeInForce":      "GTC",
-        "quantity":         f"{qty:.8f}".rstrip("0").rstrip("."),
-        "price":            f"{slp:.8f}".rstrip("0").rstrip("."),
-        "stopPrice":        f"{sp:.8f}".rstrip("0").rstrip("."),
-        "newOrderRespType": "FULL",
-    }
 
-    log.info("PLACING STOP-LOSS: %s stopPrice=%.6f limitPrice=%.6f qty=%.8f", symbol, sp, slp, qty)
+    if use_trailing and stop_loss_pct is not None:
+        # Convert stop_loss_pct (e.g. 5.0%) to basis points (500), clamp to Binance limits
+        trailing_delta = max(10, min(3000, int(stop_loss_pct * 100)))
+        params = {
+            "symbol":           pair,
+            "side":             "SELL",
+            "type":             "STOP_LOSS",
+            "quantity":         f"{qty:.8f}".rstrip("0").rstrip("."),
+            "trailingDelta":    trailing_delta,
+            "newOrderRespType": "FULL",
+        }
+        log.info("PLACING TRAILING STOP-LOSS: %s trailingDelta=%d bps (%.1f%%) qty=%.8f",
+                 symbol, trailing_delta, stop_loss_pct, qty)
+    else:
+        # Fallback: traditional STOP_LOSS_LIMIT
+        sp  = _round_tick(stop_price, filters["tick_size"])
+        slp = _round_tick(stop_price * 0.995, filters["tick_size"])
+        params = {
+            "symbol":           pair,
+            "side":             "SELL",
+            "type":             "STOP_LOSS_LIMIT",
+            "timeInForce":      "GTC",
+            "quantity":         f"{qty:.8f}".rstrip("0").rstrip("."),
+            "price":            f"{slp:.8f}".rstrip("0").rstrip("."),
+            "stopPrice":        f"{sp:.8f}".rstrip("0").rstrip("."),
+            "newOrderRespType": "FULL",
+        }
+        log.info("PLACING STATIC STOP-LOSS: %s stopPrice=%.6f limitPrice=%.6f qty=%.8f",
+                 symbol, sp, slp, qty)
+
     raw = _signed_post("/api/v3/order", params)
     return _parse_order(raw)
 
@@ -443,6 +478,36 @@ def place_stop_loss_order(symbol: str, quantity: float, stop_price: float) -> di
 # ═══════════════════════════════════════════════════════════════
 #  Order management
 # ═══════════════════════════════════════════════════════════════
+
+def cancel_order_list(symbol: str, order_list_id: int) -> dict:
+    """
+    Cancel an entire OCO order list by orderListId.
+    Use this when manually selling a position that has an OCO (take-profit + stop-loss)
+    instead of cancel_order, which would only cancel one leg.
+    """
+    pair = _to_usdt_pair(symbol)
+    params = {
+        "symbol":      pair,
+        "orderListId": order_list_id,
+        "timestamp":   _server_time_ms(),
+        "recvWindow":  10_000,
+    }
+    params["signature"] = _sign(params)
+    resp = requests.delete(
+        f"{BINANCE_BASE}/api/v3/orderList",
+        headers=_headers(),
+        params=params,
+        timeout=10,
+    )
+    _raise_for_binance(resp)
+    raw = resp.json()
+    return {
+        "order_list_id": raw.get("orderListId"),
+        "symbol":        pair,
+        "status":        raw.get("listOrderStatus"),
+        "orders_cancelled": len(raw.get("orderReports", [])),
+    }
+
 
 def cancel_order(symbol: str, order_id: int) -> dict:
     """Cancel an open order by order ID."""

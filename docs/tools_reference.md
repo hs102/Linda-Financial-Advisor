@@ -1,6 +1,6 @@
 # Linda Tools Reference
 
-Linda has **34 tools** registered in the LangGraph ReAct agent. Some are stateless (defined at module level), others are user-scoped closures (user_id pre-bound inside `build_agent()`).
+Linda has **36 tools** registered in the LangGraph ReAct agent. Some are stateless (defined at module level, available in all contexts including scans), others are user-scoped closures (user_id pre-bound inside `build_agent()`).
 
 ---
 
@@ -70,6 +70,23 @@ Why ATR stops are better than fixed 5%:
 - BTC (low volatility, ATR ~2%) → stop at ~3% — tight because BTC doesn't swing much
 - SOL (high volatility, ATR ~6%) → stop at ~9% — wide enough to survive normal daily noise
 - A fixed 5% stop on SOL gets hit constantly by normal price swings and exits positions early
+
+---
+
+## Rug Risk & Discovery Tools (Stateless — available in scans)
+
+| Tool | Source | What It Returns |
+|------|--------|-----------------|
+| `check_rug_risk(symbol)` | Binance Web3 API | Top-10 holder concentration for non-major coins. Returns `HIGH` (>60%, hard skip), `ELEVATED` (40–60%, halve position), or `SAFE` (<40%). Major coins (BTC/ETH/SOL/XRP/BNB etc.) return instantly as `MAJOR_COIN`. |
+| `get_binance_trending()` | Binance Web3 API (BSC) | Top trending tokens on Binance Smart Chain (24h): symbol, price change, volume. Used in morning briefing discovery. Conversational context only. |
+
+---
+
+## Debate Tools (Stateless — available in all contexts)
+
+| Tool | Source | What It Returns |
+|------|--------|-----------------|
+| `debate_trade(symbol)` | `services/debate.py` | Runs Bull analyst + Bear analyst in parallel (both Gemini 2.5 Flash, 160 words each). Facilitator (Gemini Flash Lite, temp=0) picks the stronger argument. Returns a structured verdict: winner, key argument, key counterargument. Called before any execute_buy as the final gate. |
 
 ---
 
@@ -149,7 +166,9 @@ These are closures — `user_id` is pre-bound. They interact with live APIs and 
 
 | Context | Models Used | Tools Available |
 |---------|-------------|-----------------|
-| Conversational chat | Depends on intent (see config.py) | All 34 tools |
-| AUTONOMOUS TRADE SCAN | Claude Sonnet 4.6 | All 34 tools + `web_search` freely |
-| MORNING BRIEFING | Gemini 2.5 Flash | All 34 tools |
-| Image analysis | OpenRouter Vision | Vision LLM only (no ReAct tools) |
+| Conversational chat | Depends on intent (see config.py) | All 36 tools |
+| AUTONOMOUS TRADE SCAN | MODEL_SCAN (Kimi K2.5 by default) | All 36 tools |
+| MORNING BRIEFING | MODEL_STANDARD (Gemini 2.5 Flash) | All 36 tools |
+| Image analysis | MODEL_VISION (Gemini 2.5 Flash) | Vision LLM only (no ReAct tools) |
+
+**Note on stateless vs user-scoped:** Stateless tools (market data, rug risk, debate, news/compliance, web search) are available to ALL contexts including autonomous scans. User-scoped tools (portfolio, trade execution, tracker, performance, net worth) require `user_id` and are closures built inside `build_agent()`.

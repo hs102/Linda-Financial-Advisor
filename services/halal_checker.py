@@ -160,14 +160,28 @@ def check_holding(
                 "reason": "Established cryptocurrency — generally considered Halal",
                 "alternatives": [],
             }
-        # Stablecoins are debatable (interest-like yields)
+        # Stablecoins held as trading cash are Halal
         if symbol in ("USDT", "USDC", "DAI", "BUSD"):
             return {
                 "symbol": symbol,
-                "halal_status": "questionable",
-                "reason": "Stablecoins can be Halal to hold, but earning yield/interest on them is Haram",
+                "halal_status": "halal",
+                "reason": "Halal to hold as trading cash. Only Haram if used for interest-bearing activities (yield farming, lending protocols). Simple holding and trading use is permissible.",
                 "alternatives": [],
             }
+        # Check DB cache for previously verified unknown coins
+        try:
+            from services.memory import get_halal_cache
+            cached = get_halal_cache(symbol, "crypto")
+            if cached:
+                return {
+                    "symbol": symbol,
+                    "halal_status": cached["halal_status"],
+                    "reason": cached["reason"],
+                    "alternatives": [],
+                    "source": cached["source"],
+                }
+        except Exception:
+            pass
         return {
             "symbol": symbol,
             "halal_status": "questionable",
@@ -219,6 +233,20 @@ def check_holding(
                     "alternatives": HALAL_ALTERNATIVES.get(category, []),
                 }
 
+    # Check DB cache for previously verified unknown stocks
+    try:
+        from services.memory import get_halal_cache
+        cached = get_halal_cache(symbol, "stock")
+        if cached:
+            return {
+                "symbol": symbol,
+                "halal_status": cached["halal_status"],
+                "reason": cached["reason"],
+                "alternatives": [],
+                "source": cached["source"],
+            }
+    except Exception:
+        pass
     return {
         "symbol": symbol,
         "halal_status": "questionable",

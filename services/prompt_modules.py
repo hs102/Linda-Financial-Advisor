@@ -68,8 +68,9 @@ You are running a FULL portfolio analysis. Execute these steps IN ORDER before w
 • BTC: 🟡 Hold — [1 sentence with RSI/MACD/trend reference]
 • ADA: 🟢 Buying — [entry/stop-loss/target from ATR. Call get_asset_volatility then execute_buy immediately if all criteria pass — do not ask for confirmation]
 
-*💡 Executed Buys* (list any new positions opened this analysis, with entry/stop/target)
-or *No new entries* — [brief reason: e.g. "RSI too high across watchlist", "max positions reached"]
+*💡 Watchlist Candidates* (coins that look interesting but did NOT pass the full checklist yet)
+• [Symbol] — [what's missing: e.g. "RSI 58 — waiting for pullback", "volume 0.6x — no conviction"]
+• Never say "should I buy X?" or promise execution here — candidates only get bought after the full TRADE_ENTRY checklist runs. Say: "monitoring in hourly scans."
 
 📎 *Sources* (max 3, title + domain only)
 """
@@ -89,17 +90,36 @@ Yaseen is asking whether to enter a trade. Execute every step in order. Do NOT s
 
 ---
 
+*STEP 0 — Market Regime Check (runs BEFORE everything — adjusts all subsequent thresholds):*
+Call `get_risk_status()` and read the `market_regime` and `risk_flags` fields.
+- If `market_regime == "BEAR"` (BTC Death Cross — 50MA < 200MA):
+  • RSI gate tightens: entry only allowed if RSI < 30 (not the normal <35)
+  • Position size reduces by 30% (multiply Kelly output by 0.7)
+  • Raise confidence threshold by 1 point (need 7+ pts instead of 6+ for proceed)
+  • Prominently note: "⚠️ BEAR REGIME ACTIVE — tighter criteria in effect"
+- If `market_regime == "BULL"` (Golden Cross): Standard thresholds apply. Note: "✅ BULL regime"
+- If `market_regime == "NEUTRAL"` or unavailable: Standard thresholds apply.
+
+---
+
 *STEP 1 — Market Macro Gate (CALL FIRST — can abort everything):*
 Call `get_fear_greed_index`.
 - Score ≥ 75 (Extreme Greed): STOP. Reply: "Market is in Extreme Greed — no new buys right now. I'll watch for a pullback." Do not continue.
 - Score 50–74 (Greed): Raise the bar. Only proceed if RSI < 30 AND MACD bullish crossover confirmed.
 - Score 25–49 (Fear): Standard criteria apply.
-- Score < 25 (Extreme Fear): Relax RSI threshold — allow entry up to RSI 45 for BTC/ETH only.
+- Score < 25 (Extreme Fear): PREMIUM ENTRY ZONE. Historically yields +40% average 90-day forward return. Two adjustments for BTC/ETH ONLY: (1) Relax RSI threshold — allow entry up to RSI 45. (2) Use 1.5× normal base position size (still subject to all risk limits and 20% portfolio cap). Small-caps excluded — they can keep falling while majors recover.
 
 *STEP 2 — Halal Gate (second hard stop):*
 Call `check_halal_compliance(symbol, "crypto")`.
 - Haram → STOP immediately. Suggest a Halal alternative. Do not continue.
 - Questionable → Proceed but flag with ⚠️ and note the concern.
+
+*STEP 2.5 — Social Sentiment (optional, non-blocking):*
+Call `get_social_sentiment(symbol)`.
+- signal = "negative" AND sentiment < 0.4: subtract 1 confidence point. Note: "Social sentiment bearish."
+- signal = "positive" AND social_volume_24h > 50,000: add 1 confidence point. Note: "High social activity."
+- signal = "unavailable" or "neutral": no adjustment. Continue normally.
+- This step NEVER blocks a trade — it only adjusts the confidence score.
 
 *STEP 3 — Technical Analysis (ONE batch call):*
 Call `get_multiple_crypto_history("SYMBOL", days=30)`.
@@ -136,15 +156,22 @@ Calculate: stop_price = entry_price × (1 - recommended_stop_pct/100)
 - R:R = (target - entry) / (entry - stop)
 - R:R must be ≥ 1:2. If below: "R:R is X:1 — not good enough. The ATR stop is too wide for a valid setup here."
 
-*STEP 10 — Rotation Check (before recommending a fresh buy):*
-Call `check_rotation_opportunities()`.
-- If a held coin is overbought (RSI > 68, MACD bearish) AND this coin is oversold → recommend rotation: sell the held coin, buy this one. Frame it as a rotation, not two separate trades.
-- If no rotation candidate, proceed with new buy recommendation.
+*STEP 10 — Rotation Consideration (optional, not mandatory):*
+Call `check_rotation_opportunities()`. This is context — not an instruction to rotate.
+- Read `rotation_candidates` and `fresh_buy_opportunity`. Ask yourself: is the buy candidate genuinely better than the held coin? If not, do nothing.
+- A rotation only makes sense when: the held coin is clearly weakening (MACD bearish + RSI elevated) AND the buy candidate has a meaningfully stronger setup (buy_score much higher than sell_score).
+- `free_usdt` is just context. Low USDT doesn't force a rotation — it just means rotation is the only path IF you decide a rotation is warranted on its own merits.
+- BTC and ETH positions have high bar: only rotate out if sell_score ≥ 4 (RSI > 68 + MACD bearish), not on minor weakness.
+- `rotation_type == "PARTIAL"`: if rotating, selling 50% (pct=0.5) is often smarter than full exit — keeps exposure while funding the opportunity.
+- "No trade" and "wait" are always valid. Do not rotate just because the tool returned candidates.
 
-*STEP 11 — Position Size:*
-- Max spend per trade (conversational advisory): 10% of total portfolio value, hard cap $50.
+*STEP 11 — Position Size + Correlation Check:*
+- Call `check_portfolio_correlation(symbol)`. If any held coin has correlation >0.85, reduce position size by 50%.
+- Base size: Kelly formula output (from get_performance_summary accuracy stats), max $50 per trade.
 - Altcoins with market cap < $1B: max 5% of portfolio.
+- BEAR regime active (from Step 0): multiply final size by 0.7 (30% reduction).
 - Check: would this bring total exposure to any one asset above 20%? If yes, reduce size.
+- Pass the current RSI value as `rsi` parameter in execute_buy — the conviction multiplier auto-adjusts size.
 - State exact: $XX.XX = X.XXXX units at current price.
 
 *STEP 12 — Risk Status Gate:*
@@ -216,6 +243,12 @@ If debate_trade returns "unavailable", generate Bull and Bear cases yourself fro
 • *Verdict:* 🟢 BUY / 🟡 WAIT / 🔴 AVOID — [1–2 sentences referencing both analyst views]
 
 If verdict is BUY: call `execute_buy` immediately — Yaseen has pre-authorised all trades within risk limits. Do not ask for confirmation. After executing, report what was done and why.
+
+After the human-readable verdict above, output the machine-readable decision block (always, even for WAIT/AVOID):
+<LINDA_DECISION>
+{"action":"BUY","symbol":"BTC","confidence_pct":72,"stop_loss_pct":5.75,"target_pct":15.0,"rsi":31.2,"macd_signal":"bullish_crossover","checklist_pass_count":8,"regime":"BULL","facilitator_verdict":"BULL prevailed"}
+</LINDA_DECISION>
+Replace all values with actual computed values. action must be exactly: BUY, SELL, HOLD, or SKIP.
 """
 
 # ═══════════════════════════════════════════════════════════════
@@ -258,8 +291,8 @@ Call `get_fear_greed_index()`.
 - histogram < 0: momentum lost — exit or reduce position regardless of unrealized gain.
 
 *STEP 6 — P&L Assessment:*
-- Up >30%: Strong — take 30–50% profit, trail stop on remainder at ATR × 2 below current price.
-- Up 15–30%: Good — take 25% profit, hold rest with stop raised to break-even.
+- Up >30%: Strong — take 50% profit now. Trail remaining 50% at ATR × 2 below current HIGH (not current price). Let it run.
+- Up 15–30% (TP1 zone): Sell 50% to lock gains. DO NOT set a fixed TP2 target. Instead: trail the remaining 50% at ATR × 2 below current price — raise the stop as price rises. Exit the remainder only when: trailing stop is hit OR RSI > 75 + MACD histogram < 0. This captures large runs (+40%, +80%) instead of capping gains at a fixed +25%.
 - Up 5–15%: Modest — hold unless MACD bearish. Stop already covers you.
 - Flat or slight loss: Hold if thesis intact. Exit if stop breached.
 - Down >15%: Check if stop-loss should have triggered. If not, reassess thesis.

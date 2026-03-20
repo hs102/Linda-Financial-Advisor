@@ -27,7 +27,7 @@ import requests
 from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from config import OPENROUTER_API_KEY, OPENROUTER_BASE_URL, MODEL_STANDARD
+from config import OPENROUTER_API_KEY, OPENROUTER_BASE_URL, MODEL_STANDARD, MODEL_LITE
 
 log = logging.getLogger(__name__)
 
@@ -292,6 +292,51 @@ def _sanitise(text: str) -> str:
     )
 
 
+# ── Facilitator ───────────────────────────────────────────────
+
+_FACILITATOR_SYSTEM = """\
+You are a neutral trade arbitrator. You receive a BULL case and a BEAR case for buying a crypto asset.
+Your job: commit to which side's argument is stronger based purely on the data.
+Output exactly 2 sentences:
+1. Which side prevailed and the single most decisive data point (be specific — cite the number).
+2. One-sentence acknowledgment of the losing side's strongest point and why it didn't win.
+No hedging. No "it depends." Pick a side and commit.\
+"""
+
+
+def _run_facilitator(symbol: str, bull_case: str, bear_case: str, market_data: str) -> str:
+    """
+    Third LLM call — lightweight arbitrator that commits to which analyst won.
+    Uses MODEL_LITE at temperature=0 for cheap, deterministic output.
+    """
+    try:
+        llm = ChatOpenAI(
+            model=MODEL_LITE,
+            api_key=OPENROUTER_API_KEY,
+            base_url=OPENROUTER_BASE_URL,
+            max_tokens=120,
+            temperature=0,
+            default_headers={
+                "HTTP-Referer": "https://linda-financial-advisor.local",
+                "X-Title": "Linda Financial Advisor - Facilitator",
+            },
+        )
+        human_msg = (
+            f"Asset: {symbol.upper()}\n\n"
+            f"BULL CASE:\n{bull_case}\n\n"
+            f"BEAR CASE:\n{bear_case}\n\n"
+            f"Commit to which side is stronger. 2 sentences only."
+        )
+        response = llm.invoke([
+            SystemMessage(content=_FACILITATOR_SYSTEM),
+            HumanMessage(content=human_msg),
+        ])
+        return response.content.strip()
+    except Exception as exc:
+        log.warning("[DEBATE] Facilitator failed for %s: %s", symbol, exc)
+        return ""
+
+
 # ── Public entry point ────────────────────────────────────────────
 
 def run_trade_debate(symbol: str, current_query: str, user_id: str | None = None,
@@ -336,6 +381,11 @@ def run_trade_debate(symbol: str, current_query: str, user_id: str | None = None
 
     log.info("[DEBATE] Debate complete for %s", sym)
 
+    # Run facilitator — lightweight arbitrator that commits to winner (sequential, fast)
+    facilitator_verdict = _sanitise(_run_facilitator(sym, bull_case, bear_case, market_data or ""))
+    if facilitator_verdict:
+        log.info("[DEBATE] Facilitator verdict for %s: %s", sym, facilitator_verdict[:80])
+
     # Persist to DB (non-blocking, best-effort)
     if user_id:
         try:
@@ -351,13 +401,19 @@ def run_trade_debate(symbol: str, current_query: str, user_id: str | None = None
         except Exception as exc:
             log.debug("[DEBATE] DB save failed (non-fatal): %s", exc)
 
+    facilitator_block = (
+        f"*FACILITATOR VERDICT:* {facilitator_verdict}\n\n"
+        if facilitator_verdict else ""
+    )
+
     return (
         f"## Independent Pre-Trade Debate: {sym}\n\n"
         f"Two analysts evaluated this trade independently and in parallel - "
         f"neither knew what the other would say.\n\n"
+        f"{facilitator_block}"
         f"*BULL ANALYST - committed to the buy case:*\n{bull_case}\n\n"
         f"*BEAR ANALYST - committed to the risk case:*\n{bear_case}\n\n"
-        f"*Your task:* Do NOT just repeat these. Weigh them against each other. "
-        f"The bull analyst is incentivised to find reasons to buy; the bear is incentivised to find reasons to skip. "
-        f"Your verdict must justify why one side's arguments outweigh the other's."
+        f"*Your task:* The facilitator has committed to a winner above. You must either agree and "
+        f"explain why, or disagree and cite the specific data point that overrides the facilitator's verdict. "
+        f"Do NOT hedge. Your verdict must be decisive."
     )

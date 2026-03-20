@@ -1,201 +1,200 @@
-# Linda Session Handoff — 2026-03-18
+# Linda Session Handoff — 2026-03-20
 
-This document captures all work done in the previous session and what remains to be done.
-Pick up from here without needing to re-read the full transcript.
-
----
-
-## What Was Done This Session
-
-### 1. Fixed: Classifier Called During Every Autonomous Scan (Token Waste)
-**File:** `services/agent.py` — `build_agent()` lines ~897–918
-
-**Problem:** `classify_intent()` (Gemini Lite API call) was being called on EVERY `build_agent()` invocation, even when `force_intents=[]` was passed (autonomous scans). The result was immediately thrown away and overridden by `force_intents`. This was billing one Gemini Lite call per scan step — and scans have 4–8 steps, so each full scan wasted 4–8 classifier calls.
-
-**Fix:** Restructured the intent classification block from:
-```python
-# BAD: always calls classifier, then overrides
-else:
-    intents = classify_intent(...)  # always called
-if force_intents is not None:
-    intents = force_intents          # then immediately thrown away
-```
-To:
-```python
-# GOOD: elif chain skips classifier entirely when force_intents provided
-elif force_intents is not None:
-    intents = force_intents
-    selected_model = MODEL_STANDARD  # overridden by force_model below
-    log.info("[ROUTER] force_intents=%s (classifier skipped)", ...)
-else:
-    intents = classify_intent(...)   # only called for conversational messages
-```
+This document captures all work done in the previous sessions. Pick up from here.
 
 ---
 
-### 2. Fixed: Duplicate Market Scan Runs (Root Cause of 403 Token Limit)
-**File:** `services/autonomous_scanner.py` — top of file + `market_scan()`
+## What Was Done This Session (2026-03-19)
 
-**Problem:** At hourly boundaries (e.g., 04:00, 08:00 etc.), both the **hourly pre-scan** AND the **4h safety net** fire simultaneously. When hourly pre-scan finds signals, it calls `market_scan()`. The 4h job ALSO calls `market_scan()` at the same moment. Result: two full Sonnet scans run in parallel.
+### Feature Expansion Patch — 10 New Features Implemented
 
-OpenRouter CSV confirmed this: identical prompt token counts (e.g., `10,286 → 200` appearing twice, `9,449 → 61` appearing twice) at the same timestamp. Two scans × ~4 Sonnet steps each = 8 Sonnet calls when 4 was correct.
+All 10 features from the approved plan were implemented and verified. Summary below:
 
-**Fix:** Added module-level dedup guard:
-```python
-_last_market_scan: dict[str, datetime] = {}
-_scan_lock = threading.Lock()
-_MIN_SCAN_INTERVAL_MINUTES = 30
-```
-At the top of `market_scan()`, checks if last scan for this user was < 30 min ago — if yes, returns immediately with `{"skipped": True}`.
+#### Feature 9 — Halal Verdict Cache
+- `services/memory.py`: `halal_cache` table added to `init_db()`, seeded with 22 verdicts at startup
+- `services/memory.py`: `get_halal_cache()` + `save_halal_cache()` added
+- `services/halal_checker.py`: cache lookup before fallback for unknown coins/stocks
+- **Impact:** Eliminates redundant lookups for BTC/ETH/SOL etc. on every trade scan
+
+#### Feature 1 — Volatility Regime Filter (BTC 50/200 MA)
+- `services/crypto_prices.py`: `get_btc_regime()` — fetches 210 days BTC klines, computes MA50/MA200
+- `services/risk_manager.py`: `_get_market_regime()` with 4h cache; regime added to `get_risk_status()`
+- `services/autonomous_scanner.py`: regime context injected into scan prompt
+- `services/prompt_modules.py`: Step 0 added to TRADE_ENTRY_MODULE
+- **Current state:** BEAR regime (Death Cross active as of 2026-03-19 — BTC 50MA ~$70K < 200MA ~$93K)
+
+#### Feature 4 — Debate Facilitator Node
+- `services/debate.py`: `_run_facilitator()` added — Gemini Flash Lite at temp=0, 120 tokens
+- Returns committed 2-sentence verdict prepended to debate output
+- **Impact:** Prevents Sonnet from silently discounting the debate conclusions
+
+#### Feature 6 — Structured JSON Trade Output
+- `services/prompt_modules.py`: `<LINDA_DECISION>` block added to TRADE_ENTRY_MODULE output format
+- `services/recommendation_parser.py`: `_extract_json_decision()` + fallback to regex
+
+#### Feature 5 — Conviction Multiplier
+- `services/agent.py` `_execute_buy()`: RSI-based multiplier on Kelly output
+  - RSI < 25: ×1.5 | RSI < 30: ×1.25 | RSI < 35: ×1.0 | RSI ≥ 35: ×0.75
+  - Hard cap: never exceeds 20% of portfolio
+
+#### Feature 7 — Portfolio Correlation Check
+- `services/crypto_prices.py`: `get_price_correlation(symbol_a, symbol_b, days=30)` — pure Python Pearson
+- `services/agent.py`: `_check_portfolio_correlation()` closure + registered as tool
+- `services/prompt_modules.py`: added to Step 11
+
+#### Feature 8 — LunarCrush Social Sentiment
+- `services/social_sentiment.py`: NEW FILE — `get_social_sentiment()` with 2h cache, graceful degradation
+- `config.py`: `LUNARCRUSH_API_KEY` added
+- `services/agent.py`: registered as tool `get_social_sentiment`
+- `services/prompt_modules.py`: Step 2.5 added (confidence ±1 based on sentiment)
+- **Setup required:** Add `LUNARCRUSH_API_KEY=...` to `.env` (free key at lunarcrush.com/developers)
+
+#### Feature 2 — Trailing Stop-Loss
+- `services/binance_trading.py`: `place_stop_loss_order()` now accepts `use_trailing=True`
+  - Uses `trailingDelta` in basis points (e.g. 7.91% → 791bps), clamped to Binance limits (10–3000)
+- `services/agent.py` `_execute_buy()`: passes `use_trailing=True` automatically
+
+#### Feature 3 — OCO Orders
+- `services/binance_trading.py`: `place_oco_order()` extended with `trailing_delta` param
+- `services/binance_trading.py`: `cancel_order_list()` added (DELETE `/api/v3/orderList`)
+- `services/memory.py`: `oco_order_list_id` column added to `tracked_trades`
+- `services/agent.py` `_execute_buy()`: OCO placed after every real buy (TP at +15% + trailing stop)
+- `services/agent.py` `_execute_sell()`: cancels OCO list if `oco_order_list_id` present
+
+#### Feature 10 — Dashboard: Equity Curve + P&L Attribution
+- `services/dashboard_api.py`: `get_equity_curve()` + `get_pnl_attribution()` added
+- `app.py`: `/dashboard/api/equity` + `/dashboard/api/pnl-attribution` routes added
+- `templates/dashboard/index.html`: Equity curve card (purple, green/red segment coloring, drawdown overlay on y2) + P&L attribution horizontal bar chart (green/red by profit/loss)
+
+#### Bug Fixed During Implementation
+- `services/agent.py` line 932: closing `"""` of SYSTEM_PROMPT had been replaced with Unicode curly quotes (`\xe2\x80\x9c\xe2\x80\x9d\xe2\x80\x9d`) — Python couldn't parse the file at all. Fixed by replacing with straight ASCII `"""`.
 
 ---
 
-### 3. Fixed: Morning Briefing Analyzing Wrong Coins
-**File:** `services/autonomous_scanner.py` — `morning_briefing()` prompt
+## Session 2026-03-20 — What Changed
 
-**Problem:** Morning briefing prompt told Linda to call `get_crypto_history` for every coin in `WATCHLIST = ["BTC", "ETH", "SOL", "XRP", "BNB", "ADA", "AVAX", "LINK"]`. It then labeled all those results "Holdings Checklist". So even though Yaseen only holds BTC, ADA, LINK, BNB — the briefing showed ETH, SOL, XRP, AVAX as "holdings".
+### Model Roster Optimisation
+- **MODEL_HEAVY** switched to `xiaomi/mimo-v2-pro` (from Qwen3). Set via `MODEL_HEAVY_PROVIDER=mimo_pro` in `.env`. 67% cheaper than Sonnet, near-Opus quality (ClawBench 61.5 vs 66.3). Validated with test script (`tests/test_mimo_v2_pro.py`) — passed 6/6.
+- **MODEL_SCAN** (new) = `moonshotai/kimi-k2.5` — autonomous scan Phase 2b only. 85% cheaper than Sonnet. Set via `MODEL_SCAN` in `.env`.
+- **TOKEN_BUDGETS["heavy"]** raised to max_tokens=12000 (was 7000) to give MiMo-Pro room to think internally and still produce full output.
 
-**Fix:** Rewrote the morning briefing prompt to:
-1. Explicitly call `get_binance_portfolio` FIRST, use those symbols for Holdings section
-2. Use `get_multiple_crypto_history('<held_symbols>', days=14)` — batch call for held coins ONLY
-3. Watchlist labeled clearly as "for opportunity scan only — not holdings"
-4. Added hard CRITICAL line: "Do NOT analyze ETH, SOL, XRP, AVAX as 'holdings' unless get_binance_portfolio returned them"
-5. Also added Fear & Greed index into the briefing context (was missing)
+### Binance AI Skills — Rug Risk + Trending Discovery
+- `services/binance_signals.py` — NEW: `check_token_rug_risk(symbol)` (Binance Web3 holder concentration) + `get_trending_tokens_binance(chain_id, limit)` (BSC trending tokens).
+- `check_rug_risk` added to stateless tools (available in scans). HIGH (>60% top-10 holders) = hard skip.
+- `get_binance_trending` added to conversational tools (morning briefing discovery).
+- Morning briefing: pre-fetches BSC trending tokens in Python, injects top 5 into briefing prompt.
 
----
+### Bug Fixes
+- **MiMo-Pro truncated responses**: MiMo-V2-Pro uses internal thinking tokens. Without enough max_tokens, thinking ate the budget leaving nothing for output. Fixed by raising heavy budget to 12000.
+- **Morning briefing false buy**: Holdings verdict template now explicitly says `HOLD or SELL — NEVER BUY`. Entry Opportunities RSI threshold tightened from `<40` to `<35`, added `Do NOT flag RSI > 55`.
+- **Classifier gaps**: Added examples for "do your due diligence on X" → TRADE_ENTRY, "give me the briefing" → PORTFOLIO_ANALYSIS, "how are my open trades doing" → TRADE_TRACKER. Added classification rule to prevent SIMPLE_PRICE from capturing buy-intent queries.
 
-### 4. Unified: PORTFOLIO_ANALYSIS_MODULE with Autonomous Scan Logic
-**File:** `services/prompt_modules.py` — `PORTFOLIO_ANALYSIS_MODULE`
-
-**Problem:** Conversational "analyze my portfolio" used different (older) tools and logic than the autonomous scan — no MACD check, individual `get_crypto_history` per coin instead of batch, no rotation check, no ATR reference.
-
-**Fix:** Updated `PORTFOLIO_ANALYSIS_MODULE` to:
-- `get_multiple_crypto_history` batch call for ALL held coins in ONE call (was: loop)
-- Added `check_rotation_opportunities()` step (Step 4)
-- MACD histogram analysis in Technical Analysis section
-- Volume ratio interpretation (0.7–1.5 normal, >1.5 breakout, <0.7 weak)
-- MA20 signal usage (>15% above = overextended = avoid adding)
-- Output format now shows MACD column next to RSI
-- ATR note: call `get_asset_volatility` when recommending a buy to get stop-loss %
-
----
-
-## Confirmed Done (From Previous Session — Yaseen confirmed these are complete)
-- Flask startup verification ✅
-- groq_vision.py migration to OpenRouter ✅
-- Self-learning loop wire-up (save_recommendation called after each response) ✅
+### Pre-Entry Checklist (Step 1.5 — Rug Risk)
+Added Step 1.5 between Halal check and RSI: `check_rug_risk(symbol)` for any non-major coin. Exempt: BTC, ETH, SOL, XRP, BNB, ADA, DOT, AVAX, MATIC, LINK.
 
 ---
 
 ## Pending Tasks
 
-### P1 — Monitor Token Usage After Today's Fixes
-The three root causes of the 403 key limit exceeded were:
-1. Duplicate simultaneous scans (2× Sonnet calls) → Fixed by dedup guard
-2. Classifier called during every scan step → Fixed by force_intents elif
-3. Each ReAct loop step = one Sonnet API call (this is NORMAL and expected — not a bug)
-
-**Expected result:** Each scan should now cost ~4 Sonnet calls instead of 8. Check OpenRouter dashboard after the next scan cycle.
+### P1 — Add LunarCrush API Key
+Register free key at https://lunarcrush.com/developers and add to `.env`:
+```
+LUNARCRUSH_API_KEY=your_key_here
+```
+Without this, `get_social_sentiment()` returns `{"signal": "unavailable"}` (non-blocking — trades still proceed).
 
 ### P2 — CoinGecko Rate Limiting (429 errors)
-Logs show CoinGecko returning 429 (rate limit) → fallback to Binance klines for AVAX and LINK.
-This is intermittent and the Binance fallback is working, but long-term fix would be:
-- Add a CoinGecko response cache (TTL = 5 minutes) to avoid hammering the free tier
-- `services/crypto_prices.py` is the file to modify
+Still present. Binance klines fallback works. Long-term fix: add 5-minute response cache in `services/crypto_prices.py`.
 
-### P3 — Self-Learning Loop Data Verification
-`save_recommendation()` is now called after each response (confirmed by Yaseen). Verify:
+### P3 — Self-Learning Loop Verification
+Check that recommendations table is accumulating:
 ```bash
-python -c "
-from services.memory import _connect
-conn = _connect()
-rows = conn.execute('SELECT * FROM recommendations ORDER BY created_at DESC LIMIT 5').fetchall()
-for r in rows: print(dict(r))
-"
-```
-Should show rows being saved. If empty, the recommendation parser may not be extracting BUY/SELL/HOLD verdicts correctly.
-
----
-
-## Key Architecture Reminders
-
-### Why Multiple Sonnet Calls Per Scan is NORMAL
-LangGraph ReAct loop: each time the agent calls a tool → LangGraph calls the LLM again with the tool result. One full market scan with 4 tool calls = 4–5 Sonnet API calls. This is expected. The bug was TWO scans running simultaneously → 8–10 calls.
-
-### Scan Architecture
-```
-Every 1h: hourly_pre_scan()
-  → Pure Python RSI check, no LLM
-  → If signal found: calls market_scan() (Claude Sonnet, ~4-5 API calls)
-  → Dedup guard: skips if market_scan ran < 30 min ago
-
-Every 4h: market_scan_all_users()
-  → Calls market_scan() (safety net)
-  → Dedup guard prevents duplicate if hourly just ran
-
-Every day 09:00 UTC: morning_briefing()
-  → Gemini 2.5 Flash (reporting model, cheaper)
-  → Now correctly shows only held coins in Holdings section
-```
-
-### Model Usage Per Call Type
-| Trigger | Model | Approx API Calls |
-|---------|-------|-----------------|
-| Autonomous market scan | Claude Sonnet 4.6 | 4–5 per scan |
-| Morning briefing | Gemini 2.5 Flash | 3–4 per briefing |
-| Conversational query | Depends on intent | 2–4 |
-| Intent classifier | Gemini 2.5 Flash Lite | 1 (now skipped for scans) |
-
-### Key Files
-| File | Role |
-|------|------|
-| `services/agent.py` | LangGraph agent, all tools, SYSTEM_PROMPT, model routing |
-| `services/autonomous_scanner.py` | market_scan(), morning_briefing(), hourly_pre_scan() |
-| `services/memory.py` | SQLite DB, smart_context(), save_recommendation() |
-| `services/classifier.py` | Intent classification (Gemini Lite, now skipped for scans) |
-| `services/prompt_modules.py` | Per-intent prompt text — PORTFOLIO_ANALYSIS_MODULE updated |
-| `services/groq_vision.py` | Screenshot analysis (migrated to OpenRouter this session) |
-| `config.py` | Model roster, TOKEN_BUDGETS, INTENT_TO_MODEL |
-| `app.py` | Flask webhook, APScheduler jobs |
-
-### Simulation Mode
-`SIMULATION_MODE=True` in `.env` → all execute_buy/sell hit `sim_portfolio.py` instead of real Binance. Linda doesn't know the difference. Real prices, fake portfolio.
-
-### Model Roster (OpenRouter)
-- Heavy: `qwen/qwen3-235b-a22b-thinking-2507`
-- Standard: `google/gemini-2.5-flash`
-- Lite: `google/gemini-2.5-flash-lite`
-- Trading (scan): `anthropic/claude-sonnet-4-6`
-- Vision: `google/gemini-2.5-flash` (migrated from Groq/llama-4-scout)
-
-### WATCHLIST vs Holdings
-`WATCHLIST = ["BTC", "ETH", "SOL", "XRP", "BNB", "ADA", "AVAX", "LINK"]`
-Yaseen's actual holdings (as of last known state): BTC, ADA, LINK, BNB + USDT
-The morning briefing fix ensures these are NOT confused anymore.
-
----
-
-## Verification Commands
-```bash
-# Import check
-python -c "from services.agent import handle_text_message; print('OK')"
-python -c "from services.autonomous_scanner import market_scan; print('OK')"
-
-# Check recommendations table has data
 python -c "
 from services.memory import _connect
 conn = _connect()
 rows = conn.execute('SELECT symbol, action, created_at FROM recommendations ORDER BY created_at DESC LIMIT 5').fetchall()
 print([dict(r) for r in rows])
 "
+```
 
-# Verify dedup guard works (second call should return skipped=True immediately)
+### P4 — Monitor MiMo-Pro Quality
+MiMo-V2-Pro is now live as MODEL_HEAVY. Monitor TRADE_ENTRY quality over the next week. Rollback command: set `MODEL_HEAVY_PROVIDER=sonnet` in `.env`.
+
+---
+
+## Verification Commands
+
+```bash
+# Import checks
+python -c "from services.agent import handle_text_message; print('agent OK')"
+python -c "from services.autonomous_scanner import market_scan, morning_briefing; print('scanner OK')"
+
+# Regime filter
 python -c "
-from services.autonomous_scanner import _last_market_scan
-from datetime import datetime, timezone
-_last_market_scan['test_user'] = datetime.now(timezone.utc)
-from services.autonomous_scanner import market_scan
-result = market_scan('test_user')
-print('skipped:', result.get('skipped'))  # should print: skipped: True
+from services.crypto_prices import get_btc_regime
+r = get_btc_regime()
+print('Regime:', r['regime'], '| 50MA:', round(r['ma50'],0), '| 200MA:', round(r['ma200'],0))
 "
+
+# Correlation
+python -c "
+from services.crypto_prices import get_price_correlation
+c = get_price_correlation('ETH', 'BTC', days=30)
+print('ETH-BTC 30d correlation:', round(c, 3))
+"
+
+# Halal cache
+python -c "
+from services.halal_checker import check_holding
+r = check_holding('BTC', 'crypto')
+print('BTC halal:', r.get('halal_status'))
+"
+
+# Dashboard API
+python -c "
+from services.dashboard_api import get_equity_curve, get_pnl_attribution
+print('equity points:', len(get_equity_curve('telegram:1614638673', days=30)))
+print('pnl symbols:', len(get_pnl_attribution('telegram:1614638673')))
+"
+```
+
+---
+
+## Architecture Notes
+
+### New Tool Count
+Agent now has 36 tools (was 34):
+- `check_portfolio_correlation(symbol)` — correlation check before buys
+- `get_social_sentiment(symbol)` — LunarCrush sentiment
+
+### Bear Regime Flow
+```
+get_risk_status() → reads _get_market_regime() (4h cached)
+→ injects market_regime into risk status return
+→ TRADE_ENTRY Step 0 reads market_regime from get_risk_status()
+→ If BEAR: RSI gate = <30, confidence threshold +1, position size ×0.70
+```
+
+### OCO Order Flow
+```
+execute_buy() real mode:
+  → market_order() → get fill price
+  → place_oco_order(take_profit=entry×1.15, trailing_delta=stop_loss_pct×100)
+    → fallback: trailing stop-only if OCO fails
+  → create_tracked_trade(oco_order_list_id=...)
+
+execute_sell():
+  → if oco_order_list_id: cancel_order_list()
+  → else: cancel_order(stop_loss_order_id)
+  → market sell
+```
+
+### Debate Flow
+```
+run_trade_debate(symbol):
+  → bull_case (MODEL_STANDARD = Gemini 2.5 Flash, 160 words, parallel)
+  → bear_case (MODEL_STANDARD = Gemini 2.5 Flash, 160 words, parallel)
+  → _run_facilitator(bull, bear) → 2-sentence verdict (MODEL_LITE = Gemini Flash Lite, temp=0)
+  → return "FACILITATOR VERDICT: ...\n\n## Bull:\n...\n\n## Bear:\n..."
+  Output is injected into MODEL_HEAVY (MiMo-V2-Pro) context for final synthesis
 ```

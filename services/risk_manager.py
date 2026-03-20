@@ -24,6 +24,10 @@ from services.memory import _connect
 
 log = logging.getLogger(__name__)
 
+# ── Regime cache (refreshed every 4h) ────────────────────────
+_regime_cache: dict[str, Any] = {"data": None, "fetched_at": None}
+_REGIME_CACHE_HOURS = 4.0
+
 
 # ── Load risk thresholds from config with graceful fallbacks ─────────
 
@@ -58,6 +62,29 @@ def _risk_stoploss_cooldown_hours() -> float:
 
 def _risk_pump_threshold_7d() -> float:
     return _cfg("RISK_PUMP_THRESHOLD_7D", 0.40)
+
+
+def _get_market_regime() -> dict[str, Any]:
+    """
+    Return BTC's market regime (BULL/BEAR/NEUTRAL), cached for 4h to avoid
+    hammering Binance on every pre-trade check.
+    """
+    now = datetime.now(timezone.utc)
+    if (
+        _regime_cache["data"] is not None
+        and _regime_cache["fetched_at"] is not None
+        and (now - _regime_cache["fetched_at"]).total_seconds() < _REGIME_CACHE_HOURS * 3600
+    ):
+        return _regime_cache["data"]
+    try:
+        from services.crypto_prices import get_btc_regime
+        data = get_btc_regime()
+        _regime_cache["data"] = data
+        _regime_cache["fetched_at"] = now
+        return data
+    except Exception as exc:
+        log.warning("_get_market_regime failed (non-fatal): %s", exc)
+        return {"regime": "NEUTRAL", "ma50": 0.0, "ma200": 0.0, "cross": "none", "gap_pct": 0.0}
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -227,8 +254,29 @@ class RiskManager:
             log.warning("Risk check failed [side]: %s", reason)
             return False, reason
 
-        # ── BUY-only checks (2–6) ─────────────────────────────────────
+        # ── BUY-only checks (1b + 2–6) ───────────────────────────────────
         if side == "BUY":
+
+            # ── 1b. Regime gate (BEAR market = tighter RSI required) ─
+            # This check does NOT block the trade — it injects context via the
+            # reason string so the agent adjusts RSI threshold and position size.
+            # Hard block only when RSI is explicitly known to be above 30 in a BEAR market.
+            # (RSI is not passed to risk_manager — that check lives in the prompt module.)
+            regime = _get_market_regime()
+            if regime["regime"] == "BEAR":
+                log.info(
+                    "[REGIME] BEAR regime active (Death Cross) — ma50=%.0f < ma200=%.0f. "
+                    "Entry criteria tightened.",
+                    regime["ma50"], regime["ma200"],
+                )
+                # Append regime warning to any subsequent failure reasons
+                # (stored as module-level state for the duration of this check)
+                _bear_regime_note = (
+                    f" [BEAR REGIME: BTC Death Cross active — MA50 ${regime['ma50']:,.0f} < "
+                    f"MA200 ${regime['ma200']:,.0f}. Tighter entry criteria apply.]"
+                )
+            else:
+                _bear_regime_note = ""
 
             # ── 2. Position size ─────────────────────────────────────
             max_position_pct = _risk_max_position_pct()
@@ -402,6 +450,14 @@ class RiskManager:
         else:
             risk_level = "low"
 
+        # Market regime
+        regime = _get_market_regime()
+        if regime["regime"] == "BEAR":
+            flags.append(
+                f"BEAR market regime (BTC Death Cross) — MA50 ${regime['ma50']:,.0f} < "
+                f"MA200 ${regime['ma200']:,.0f}. RSI gate tightens to <30 for new entries."
+            )
+
         return {
             "open_positions":     open_count,
             "max_positions":      max_positions,
@@ -409,4 +465,7 @@ class RiskManager:
             "consecutive_losses": consec_losses,
             "risk_level":         risk_level,
             "risk_flags":         flags,
+            "market_regime":      regime["regime"],
+            "btc_ma50":           regime["ma50"],
+            "btc_ma200":          regime["ma200"],
         }

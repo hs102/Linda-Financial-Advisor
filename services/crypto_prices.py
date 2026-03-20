@@ -296,6 +296,89 @@ def get_trending() -> list[dict[str, Any]]:
     ]
 
 
+def get_btc_regime() -> dict[str, Any]:
+    """
+    Compute BTC's market regime using the 50-day vs 200-day MA (Golden/Death Cross).
+
+    Returns:
+        {
+            "regime": "BULL" | "BEAR" | "NEUTRAL",
+            "ma50":   float,   # 50-day moving average price
+            "ma200":  float,   # 200-day moving average price
+            "cross":  "golden" | "death" | "none",
+            "gap_pct": float,  # (ma50 - ma200) / ma200 * 100 — how far apart the MAs are
+        }
+    NEUTRAL is returned when data is insufficient or the fetch fails.
+    """
+    try:
+        history = _binance_history("BTC", days=210)  # extra buffer in case some candles missing
+        if not history or len(history) < 201:
+            log.warning("[REGIME] Insufficient BTC history (%d candles) — returning NEUTRAL", len(history) if history else 0)
+            return {"regime": "NEUTRAL", "ma50": 0.0, "ma200": 0.0, "cross": "none", "gap_pct": 0.0}
+
+        prices = [d["price"] for d in history]
+        ma50  = sum(prices[-50:])  / 50
+        ma200 = sum(prices[-200:]) / 200
+        gap_pct = round((ma50 - ma200) / ma200 * 100, 2)
+
+        if ma50 > ma200:
+            regime = "BULL"
+            cross  = "golden"
+        elif ma50 < ma200:
+            regime = "BEAR"
+            cross  = "death"
+        else:
+            regime = "NEUTRAL"
+            cross  = "none"
+
+        log.info("[REGIME] BTC regime=%s | MA50=%.0f | MA200=%.0f | gap=%.2f%%", regime, ma50, ma200, gap_pct)
+        return {"regime": regime, "ma50": round(ma50, 2), "ma200": round(ma200, 2),
+                "cross": cross, "gap_pct": gap_pct}
+    except Exception as exc:
+        log.warning("[REGIME] get_btc_regime failed (returning NEUTRAL): %s", exc)
+        return {"regime": "NEUTRAL", "ma50": 0.0, "ma200": 0.0, "cross": "none", "gap_pct": 0.0}
+
+
+def get_price_correlation(symbol_a: str, symbol_b: str, days: int = 30) -> float | None:
+    """
+    Compute the Pearson correlation between two coins' daily closing prices over `days`.
+
+    Returns a float in [-1, 1], or None if data cannot be fetched.
+    Pure-Python, no numpy required (30 data points is trivially fast).
+    """
+    try:
+        hist_a = _binance_history(symbol_a, days=days + 2)
+        hist_b = _binance_history(symbol_b, days=days + 2)
+
+        if not hist_a or not hist_b or len(hist_a) < days or len(hist_b) < days:
+            return None
+
+        # Align to same length using the most recent `days` candles
+        prices_a = [d["price"] for d in hist_a[-days:]]
+        prices_b = [d["price"] for d in hist_b[-days:]]
+        n = min(len(prices_a), len(prices_b))
+        prices_a = prices_a[-n:]
+        prices_b = prices_b[-n:]
+
+        if n < 5:
+            return None
+
+        mean_a = sum(prices_a) / n
+        mean_b = sum(prices_b) / n
+
+        cov   = sum((prices_a[i] - mean_a) * (prices_b[i] - mean_b) for i in range(n))
+        var_a = sum((v - mean_a) ** 2 for v in prices_a)
+        var_b = sum((v - mean_b) ** 2 for v in prices_b)
+
+        denom = (var_a * var_b) ** 0.5
+        if denom == 0:
+            return None
+        return round(cov / denom, 4)
+    except Exception as exc:
+        log.warning("get_price_correlation(%s, %s) failed: %s", symbol_a, symbol_b, exc)
+        return None
+
+
 def format_crypto_summary(info: dict[str, Any]) -> str:
     """Turn a price dict into a short WhatsApp-friendly summary."""
     if not info:

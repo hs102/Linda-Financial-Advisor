@@ -7,21 +7,21 @@ Linda has two completely different modes that can look similar but work differen
 ### 1. Conversational Analysis ("analyze my portfolio")
 - **Triggered by:** You asking Linda something in chat
 - **Intent:** `PORTFOLIO_ANALYSIS`, `TRADE_ENTRY`, `TRADE_EXIT`, etc.
-- **Model:** Depends on intent — heavy analysis uses Claude Sonnet/Haiku, simple queries use Gemini Flash
+- **Model:** Depends on intent — heavy analysis uses MiMo-V2-Pro (thinking), simple queries use Gemini Flash Lite
 - **Executes trades:** Only if you explicitly ask ("buy me $20 of BTC")
 - **Output:** Goes back to your Telegram as a chat reply
 
 ### 2. Autonomous Trade Scan (`market_scan()`)
 - **Triggered by:** APScheduler every 4h, hourly pre-scan if signals detected, or you saying "trade scan" in Telegram
-- **Model:** Always Claude Sonnet 4.6 (the trade decision model)
+- **Model:** `MODEL_SCAN` — default `moonshotai/kimi-k2.5` (Phase 2b execution); Phase 2a data gathering uses Gemini 2.5 Flash
 - **Executes trades:** Yes, autonomously — if all criteria pass, Linda calls `execute_buy/sell` herself
 - **Output:** Only sends Telegram if a trade was executed (or stop-loss triggered)
 
 ### 3. Morning Briefing (`morning_briefing()`)
 - **Triggered by:** APScheduler at 09:00 UTC, or "morning briefing" in Telegram
-- **Model:** Gemini 2.5 Flash (reporting model — cheaper, faster)
+- **Model:** `MODEL_STANDARD` — Gemini 2.5 Flash (reporting model — cheaper, faster)
 - **Executes trades:** Can, if something is obvious — but primary job is the daily report
-- **Output:** Always sends a Telegram message (the briefing)
+- **Output:** Always sends a Telegram message (the briefing) + a 7-day portfolio chart image
 
 ---
 
@@ -69,18 +69,34 @@ Both conversational and autonomous scans follow this checklist. The autonomous s
 **ALL conditions must pass — failing even one = skip the trade.**
 
 ```
+0. Market regime filter (pre-loaded by Python before Phase 2b)
+   → BTC MA50 vs MA200:
+       BEAR (Death Cross): RSI threshold tightens to <30, position size ×0.7, score ≥6 required
+       BULL (Golden Cross): RSI threshold relaxes to <38, score ≥4 required
+       NEUTRAL: standard thresholds apply (RSI <35, score ≥5)
+
 1. Halal check (check_halal_compliance)
    → If Haram: STOP immediately. Skip the coin entirely.
+   → Results are cached in halal_cache table to avoid repeat API calls.
+
+1.5. Rug risk check — NON-MAJOR coins only (check_rug_risk)
+   → Calls Binance Web3 API to fetch top-10 holder concentration.
+   → Top 10 holders >60% = HIGH RUG RISK → hard skip.
+   → Top 10 holders 40–60% = ELEVATED → halve position size.
+   → Top 10 holders <40% = SAFE → proceed.
+   → Exempt: BTC, ETH, SOL, XRP, BNB, ADA, DOT, AVAX, MATIC, LINK (major assets).
 
 2. RSI check (get_multiple_crypto_history)
-   → RSI < 35: oversold — potential entry
+   → BEAR regime: RSI < 30 required
+   → NEUTRAL: RSI < 35 required
+   → BULL: RSI < 38 required
+   → With Extreme Fear (F&G < 25): relax to RSI < 45 for BTC/ETH only
    → RSI > 70: overbought — skip or exit
-   → With Extreme Fear (F&G < 25): can relax to RSI < 45 for BTC/ETH only
 
 3. MACD confirmation (macd.histogram from get_multiple_crypto_history)
    → histogram > 0: bullish momentum confirmed — proceed
    → histogram < 0: bearish momentum — SKIP even if RSI is low
-   → histogram just crossed 0 upward: strongest buy signal
+   → histogram just crossed 0 upward: strongest buy signal (+2 confidence pts)
 
 4. Volume confirmation (volume_ratio)
    → volume_ratio >= 0.8: acceptable
@@ -96,12 +112,12 @@ Both conversational and autonomous scans follow this checklist. The autonomous s
 
 7. ATR-based stop (get_asset_volatility)
    → Call get_asset_volatility(symbol) to get recommended_stop_pct
-   → Use this value in execute_buy(stop_loss_pct=X) — never use a flat 5%
+   → Use this value in execute_buy(stop_loss_pct=X) — never use a flat %
    → ATR adapts the stop to the coin's actual daily volatility
 
 8. Fear & Greed macro filter
    → Index > 75 (Extreme Greed): NO new buys at all
-   → Index < 25 (Extreme Fear): relax RSI threshold (see step 2)
+   → Index < 25 (Extreme Fear): relax RSI threshold (see step 2), 1.5× position for BTC/ETH
 
 9. R:R ratio
    → Entry / ATR stop / target (+15% minimum)
@@ -112,13 +128,19 @@ Both conversational and autonomous scans follow this checklist. The autonomous s
        sell an overbought held coin → buy the oversold candidate
     → If rotation candidate found: execute rotation instead of new buy
 
-11. Position size
-    → Never >20% of portfolio in one asset
-    → Small/unknown coins: max 5%
+11. Portfolio correlation (check_portfolio_correlation)
+    → If new coin is >0.85 correlated with an existing holding:
+       reduce position size by 50% (redundant exposure)
 
 12. Risk status (get_risk_status)
     → Daily loss limit not hit? Open positions under max? Consecutive losses OK?
     → If any limit breached: BLOCKED
+
+Debate (TRADE_ENTRY and scans with candidates):
+    → debate_trade(symbol) runs Bull analyst + Bear analyst in parallel (Gemini Flash)
+    → Facilitator (Gemini Flash Lite) picks the stronger argument
+    → If Bear wins debate: SKIP even if all checklist items pass
+    → Bull/Bear verdict is injected into the final decision context
 ```
 
 ---
@@ -144,21 +166,25 @@ market_scan()
   │   • If down >= ATR stop from entry: execute_sell(pct=1.0) immediately
   │   • If stop-loss triggered: send Telegram alert immediately
   │
-  └── Phase 2: Claude Sonnet 4.6 full analysis
+  └── Phase 2: MODEL_SCAN (moonshotai/kimi-k2.5) full analysis
       • Prompt contains:
           - Portfolio total
           - Fear & Greed index (from alternative.me)
           - Adaptive buy amount ($10–$30 based on accuracy)
           - Last 5 trades from order_log
-          - Full 12-step checklist (now includes MACD, ATR, rotation)
-      • Linda calls tools (batch-optimised — ~7 tool calls total):
+          - Full pre-entry checklist (regime, rug risk, RSI, MACD, ATR, rotation, debate)
+          - Pre-computed debate verdict (Bull vs Bear) for any candidates
+          - Pre-fetched Binance Web3 trending tokens (for discovery)
+      • Linda calls tools (~7–10 total, batch-optimised):
           1. get_binance_portfolio
-          2. get_trending_crypto
+          2. get_trending_crypto + get_binance_trending (Web3 BSC trending)
           3. get_multiple_crypto_history(all coins at once) ← batch, 1 call
           4. check_rotation_opportunities() ← checks held vs watchlist RSI+MACD
           5. search_financial_news + web_search
-          6. check_halal_compliance for unknown coins only
-          7. get_asset_volatility(symbol) before any execute_buy ← ATR stop
+          6. check_halal_compliance for unknown/non-major coins only
+          7. check_rug_risk(symbol) for non-major coins
+          8. get_asset_volatility(symbol) before any execute_buy ← ATR stop
+          9. debate_trade(symbol) for any buy candidate that passes checklist
       • Rotation takes priority: if a held coin is overbought + MACD bearish
         AND a watchlist coin is oversold + MACD bullish → rotate instead of new buy
       • If setup passes all criteria: calls execute_buy/execute_sell

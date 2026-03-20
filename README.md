@@ -61,9 +61,18 @@ APScheduler (runs in background)
 | **Adaptive sizing** | Buy $10–$30 per trade based on historical accuracy score |
 | **Fear & Greed filter** | Fetches alternative.me index — no new buys above 75 (Extreme Greed) |
 | **Technical analysis** | RSI(14), volume ratio, MA20 proximity, 7d/30d trend, RSI divergence, sector concentration |
-| **Halal enforcement** | Mandatory `check_halal_compliance` for all non-watchlist coins before any trade |
+| **Halal enforcement** | Mandatory `check_halal_compliance` for all non-watchlist coins before any trade. Common coins cached to avoid repeated LLM lookups. |
 | **Hard risk controls** | Daily loss limit, max open positions, consecutive loss pause, position size cap |
 | **Three-tier model routing** | Heavy analysis → Qwen3 Thinking · Standard → Gemini 2.5 Flash · Simple → Flash Lite |
+| **Volatility regime filter** | BTC 50MA vs 200MA (Golden/Death Cross) — Bear regime tightens RSI gate to <30 and reduces position sizes by 30% |
+| **Debate facilitator** | 3rd LLM call after Bull+Bear analyst debate commits to the winning argument with a decisive data point |
+| **Conviction multiplier** | RSI depth drives position size: RSI<25 = +50%, RSI<30 = +25%, RSI>35 = −25% (capped at 20% portfolio) |
+| **Trailing stop-loss** | Binance `trailingDelta` instead of static stop — locks in gains as price rises |
+| **OCO orders** | Take-profit limit at +15% + trailing stop placed simultaneously after every buy. Whichever triggers first cancels the other. |
+| **Portfolio correlation** | Checks 30-day Pearson correlation before buying — blocks doubling up on correlated coins (>0.85) |
+| **Social sentiment** | LunarCrush galaxy score + sentiment adjusts trade confidence ±1 point |
+| **Structured JSON output** | Every trade decision includes a `<LINDA_DECISION>` JSON block for reliable parsing |
+| **Dashboard charts** | Equity curve with drawdown overlay + P&L attribution bar chart by coin |
 
 ---
 
@@ -109,6 +118,7 @@ BINANCE_TRADING_SECRET_KEY=your_trading_secret
 # Optional
 TAVILY_API_KEY=your_tavily_key
 T212_API_TOKEN=your_t212_token
+LUNARCRUSH_API_KEY=your_lunarcrush_key   # free at lunarcrush.com/developers
 ```
 
 ### 4. Start
@@ -187,7 +197,10 @@ Linda-Financial-Advisor/
 │   ├── risk_manager.py            # Hard risk controls (drawdown, position size, etc.)
 │   ├── performance_tracker.py     # Weekly outcome checks + monthly learning notes
 │   ├── smart_search.py            # Tavily web search integration
-│   └── networth_tracker.py        # Daily net worth snapshots
+│   ├── networth_tracker.py        # Daily net worth snapshots
+│   ├── social_sentiment.py        # LunarCrush v4 social sentiment API
+│   ├── dashboard_api.py           # Dashboard data endpoints (equity curve, P&L attribution)
+│   └── recommendation_parser.py   # Extracts BUY/SELL/HOLD from responses + JSON block parser
 │
 ├── utils/
 │   └── formatters.py              # Telegram markdown formatting helpers
@@ -251,16 +264,22 @@ smart_context() Tier 0
 
 Before every autonomous buy, Linda enforces:
 
-1. Halal check — Haram = immediate skip
-2. RSI(14) < 35 (or < 45 in Extreme Fear)
-3. Volume ratio > 0.8 — drying up = skip
-4. 7d positive AND 30d not < -20%
-5. Price not > 15% above MA20
-6. Fear & Greed < 75 (Extreme Greed = no new buys)
-7. R:R ratio >= 1:2
-8. Position size <= 20% of portfolio (5% for small caps)
-9. No more than 2 coins from same sector
-10. Risk status OK (daily loss, open positions, consecutive losses)
+0. **BTC market regime** — if Death Cross (50MA < 200MA), RSI gate tightens to <30 and position size reduces 30%
+1. Halal check — Haram = immediate skip (common coins served from DB cache)
+2. RSI(14) < 35 (or < 45 in Extreme Fear; < 30 in Bear regime)
+3. MACD histogram > 0 — bearish histogram = skip even if RSI is low
+4. Volume ratio >= 0.8 — drying up = skip
+5. 7d positive AND 30d not worse than −15%
+6. Price not > 15% above MA20
+7. Fear & Greed < 75 (Extreme Greed = no new buys)
+8. ATR stop-loss calculated via `get_asset_volatility()` — never a flat %
+9. R:R ratio >= 1:2 (minimum +15% target)
+10. Rotation check before new buy (`check_rotation_opportunities`)
+11. Portfolio correlation < 0.85 with existing holdings
+12. Position size <= 20% of portfolio (5% for small caps); conviction multiplier applied from RSI depth
+13. Risk status OK (daily loss, open positions, consecutive losses)
+
+After buy: OCO order placed (take-profit at +15% + trailing stop-loss simultaneously).
 
 ---
 

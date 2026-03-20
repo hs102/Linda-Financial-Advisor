@@ -23,7 +23,8 @@
 | `networth_daily` | Daily total wealth snapshot (Binance + T212) | 1 row per day |
 | `portfolio_snapshots` | Portfolio data saved on each Binance fetch | Last 10 kept |
 | `model_usage_log` | Debug log: which LLM model was used per call | Grows with usage |
-| `thinking_logs` | Claude's internal reasoning (SHOW_THINKING=True) | 1 row per thinking call |
+| `thinking_logs` | Model's internal reasoning (SHOW_THINKING=True) | 1 row per thinking call |
+| `halal_cache` | Cached Halal/Haram verdicts per symbol (avoids repeat API calls) | 1 row per symbol |
 
 ---
 
@@ -150,6 +151,8 @@ Trades actively monitored with P&L. Created when Linda calls `create_tracked_tra
 | `last_price` / `last_value` | REAL | Updated daily |
 | `current_pnl` / `current_pnl_pct` | REAL | Live P&L |
 | `peak_price` / `lowest_price` | REAL | Historical extremes |
+| `stop_loss_order_id` | TEXT | Binance stop-loss order ID (cancelled on sell) |
+| `oco_order_list_id` | TEXT | Binance OCO order list ID (if OCO order placed) |
 | `exit_price` / `exit_reason` / `completed_at` | | Filled on exit |
 | `final_pnl` / `final_pnl_pct` | REAL | Closed P&L |
 
@@ -196,10 +199,22 @@ Debug log. Every LLM call recorded here.
 ---
 
 ### `thinking_logs`
-Claude's internal reasoning saved when `SHOW_THINKING=True` in `config.py`.
+Model's internal reasoning saved when `SHOW_THINKING=True` in `config.py`. Currently populated by thinking-capable models (MiMo-V2-Pro, Qwen3, Claude Haiku/Sonnet when thinking is enabled).
 
 | Column | Notes |
 |--------|-------|
-| `thinking_content` | Full extended thinking text |
+| `thinking_content` | Full reasoning text |
 | `thinking_tokens_used` | Token budget consumed |
 | `model_used` | Which model produced the thinking |
+
+---
+
+### `halal_cache`
+Cached Halal compliance verdicts. Avoids repeat LLM/API calls for coins already checked. Populated by `check_halal_compliance()`.
+
+| Column | Notes |
+|--------|-------|
+| `symbol` | Coin symbol (PK) |
+| `verdict` | `Halal`, `Haram`, or `Questionable` |
+| `reason` | Short explanation |
+| `cached_at` | UTC timestamp of last check |

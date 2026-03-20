@@ -567,6 +567,21 @@ def dashboard_debates():
     return jsonify(get_recent_debates(_DASH_USER_ID, limit=limit))
 
 
+@app.route("/dashboard/api/equity")
+def dashboard_equity():
+    """Equity curve with drawdown — for the equity curve chart."""
+    from services.dashboard_api import get_equity_curve
+    days = request.args.get("days", 90, type=int)
+    return jsonify(get_equity_curve(_DASH_USER_ID, days=days))
+
+
+@app.route("/dashboard/api/pnl-attribution")
+def dashboard_pnl_attribution():
+    """P&L breakdown by symbol — for the P&L attribution bar chart."""
+    from services.dashboard_api import get_pnl_attribution
+    return jsonify(get_pnl_attribution(_DASH_USER_ID))
+
+
 # ═══════════════════════════════════════════════════════════════
 #  Entry point
 # ═══════════════════════════════════════════════════════════════
@@ -586,10 +601,12 @@ if __name__ == "__main__":
             daily_trade_update_all_users,
             weekly_check_outcomes_all_users,
             monthly_generate_learning_all_users,
+            compact_weekly_memory_all_users,
         )
         from services.networth_tracker import take_daily_networth_snapshot_all_users
         from services.autonomous_scanner import (
-            market_scan_all_users, morning_briefing_all_users, hourly_pre_scan_all_users,
+            market_scan_all_users, morning_briefing_all_users,
+            hourly_pre_scan_all_users, evening_briefing_all_users,
         )
         scheduler = BackgroundScheduler()
 
@@ -615,10 +632,15 @@ if __name__ == "__main__":
             market_scan_all_users, 'interval',
             hours=4, id='market_scan_4h', replace_existing=True,
         )
-        # Daily at 09:00 UTC (12:00 Bahrain) — Gemini Flash morning briefing + Telegram
+        # Daily at 09:00 UTC (12:00 Bahrain) — Gemini Flash morning briefing + 7-day chart
         scheduler.add_job(
             morning_briefing_all_users, 'cron',
             hour=9, minute=0, id='morning_briefing', replace_existing=True,
+        )
+        # Daily at 17:00 UTC (20:00 Bahrain) — end-of-day snapshot + today's progress chart
+        scheduler.add_job(
+            evening_briefing_all_users, 'cron',
+            hour=17, minute=0, id='evening_briefing', replace_existing=True,
         )
         # Weekly on Monday at 09:30 UTC — check recommendation outcomes
         scheduler.add_job(
@@ -632,12 +654,19 @@ if __name__ == "__main__":
             day=1, hour=10, minute=0,
             id='monthly_learning', replace_existing=True,
         )
+        # Weekly on Sunday at 06:00 UTC — compact old conversation history into pinned summary
+        scheduler.add_job(
+            compact_weekly_memory_all_users, 'cron',
+            day_of_week='sun', hour=6, minute=0,
+            id='weekly_memory_compact', replace_existing=True,
+        )
         scheduler.start()
         log.info(
-            "📅 APScheduler started with 7 jobs: "
+            "📅 APScheduler started with 8 jobs: "
             "networth snapshot, daily trades, "
             "1h pre-scan (free), 4h Claude scan (safety net), "
-            "morning briefing (09:00 UTC), weekly outcomes, monthly learning"
+            "morning briefing (09:00 UTC), weekly outcomes, monthly learning, "
+            "weekly memory compaction (Sun 06:00 UTC)"
         )
     else:
         log.warning("⚠️  APScheduler not installed — scheduled jobs disabled. Run: pip install apscheduler")

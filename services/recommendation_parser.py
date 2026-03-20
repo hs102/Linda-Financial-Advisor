@@ -1,13 +1,17 @@
 """
 Extract trading recommendations from Linda's responses and save them to the database.
 
+Parsing order:
+  1. <LINDA_DECISION> JSON block — structured, authoritative (added by TRADE_ENTRY_MODULE)
+  2. Verdict marker regex — fallback for non-TRADE_ENTRY responses
+
 Linda's responses contain verdict markers like:
   🟢 BUY / 🟡 WAIT / HOLD / 🔴 AVOID / SELL / Verdict: [action]
-
-This parser detects these patterns, extracts the symbol from context, and persists them.
+  OR the structured block: <LINDA_DECISION>{"action": "BUY", ...}</LINDA_DECISION>
 """
 
 import re
+import json
 import logging
 from typing import Optional
 
@@ -37,6 +41,62 @@ KNOWN_SYMBOLS = {
 # Pattern to find uppercase words of 2-5 chars (potential tickers)
 TICKER_PATTERN = re.compile(r'\b([A-Z]{2,5})\b')
 
+_LINDA_DECISION_RE = re.compile(
+    r"<LINDA_DECISION>\s*(\{.*?\})\s*</LINDA_DECISION>",
+    re.DOTALL | re.IGNORECASE,
+)
+
+_ACTION_MAP = {
+    "BUY":  "BUY",
+    "SELL": "SELL",
+    "HOLD": "HOLD",
+    "SKIP": "HOLD",   # map SKIP → HOLD for DB consistency
+    "WAIT": "HOLD",
+    "AVOID": "SELL",
+}
+
+
+def _extract_json_decision(response_text: str) -> Optional[dict]:
+    """
+    Parse the structured <LINDA_DECISION>...</LINDA_DECISION> block.
+    Returns a normalised recommendation dict or None if block not found / malformed.
+    """
+    match = _LINDA_DECISION_RE.search(response_text)
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(1))
+        action_raw = str(data.get("action", "")).upper().strip()
+        action = _ACTION_MAP.get(action_raw)
+        if not action:
+            return None
+        symbol = str(data.get("symbol", "")).upper().strip()
+        if not symbol:
+            return None
+        return {
+            "symbol":       symbol,
+            "action":       action,
+            "reasoning":    (
+                f"[Structured] conf={data.get('confidence_pct')}% "
+                f"rsi={data.get('rsi')} macd={data.get('macd_signal')} "
+                f"stop={data.get('stop_loss_pct')}% target={data.get('target_pct')}% "
+                f"regime={data.get('regime')} facilitator={data.get('facilitator_verdict','')}"
+            )[:500],
+            "price": 0,
+            # Extra fields for analytics
+            "confidence_pct":       data.get("confidence_pct"),
+            "stop_loss_pct":        data.get("stop_loss_pct"),
+            "target_pct":           data.get("target_pct"),
+            "rsi":                  data.get("rsi"),
+            "macd_signal":          data.get("macd_signal"),
+            "checklist_pass_count": data.get("checklist_pass_count"),
+            "regime":               data.get("regime"),
+        }
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        log.debug("_extract_json_decision parse failed: %s", exc)
+        return None
+
+
 def _extract_symbol(text: str) -> Optional[str]:
     """Find first known ticker symbol in text."""
     # Check against known symbols first
@@ -51,6 +111,10 @@ def extract_recommendation_from_response(response_text: str, query_text: str, pr
     """
     Extract a single trading recommendation from Linda's response text.
 
+    Parsing order:
+      1. <LINDA_DECISION> JSON block (structured, authoritative)
+      2. Verdict marker regex (fallback)
+
     Returns:
         {symbol, action, reasoning, price} or None if no verdict found
     """
@@ -58,6 +122,14 @@ def extract_recommendation_from_response(response_text: str, query_text: str, pr
     if not response_text or len(response_text) < 10:
         return None
 
+    # ── Primary: structured JSON block ────────────────────────
+    json_rec = _extract_json_decision(response_text)
+    if json_rec:
+        json_rec["price"] = price or 0
+        log.debug("Extracted recommendation from <LINDA_DECISION> block: %s -> %s", json_rec["symbol"], json_rec["action"])
+        return json_rec
+
+    # ── Fallback: verdict marker regex ─────────────────────────
     # Search for verdict markers
     action = None
     for pattern, act in VERDICT_PATTERNS.items():
